@@ -555,6 +555,24 @@ class VisualVisualPromptLearner(nn.Module):
         self.exchange_self_source = getattr(cfg, 'exchange_self_source', False)
         assert sum([self.exchange_detach_source, self.exchange_free_source, self.exchange_self_source]) <= 1, \
             "--exchange_detach_source, --exchange_free_source, and --exchange_self_source are mutually exclusive"
+        # Rebuttal controls (full combination guards live in experiments/options.py;
+        # the asserts here only protect direct construction, e.g. from a notebook).
+        #   noise_source : k/v = LayerNorm(N(0,1)) -- fresh per step in train,
+        #                  one fixed buffer in eval. LKP skipped (like free_source).
+        #   init_source  : LKP pools a frozen snapshot of the photo prompts at init.
+        #   lkp_mean     : per-layer proxy = mean of the n_ctx photo tokens.
+        #   lkp_seed     : re-draw only the P->S LKP init, global RNG untouched.
+        self.exchange_noise_source = getattr(cfg, 'exchange_noise_source', False)
+        self.exchange_init_source = getattr(cfg, 'exchange_init_source', False)
+        self.lkp_mean = getattr(cfg, 'lkp_mean', False)
+        self.lkp_seed = getattr(cfg, 'lkp_seed', None)
+        assert sum([self.exchange_detach_source, self.exchange_free_source, self.exchange_self_source,
+                    self.exchange_noise_source, self.exchange_init_source]) <= 1, \
+            "--exchange_detach_source/--exchange_free_source/--exchange_self_source/" \
+            "--exchange_noise_source/--exchange_init_source are mutually exclusive"
+        assert not (self.lkp_mean and (self.exchange_free_source or self.exchange_self_source
+                                       or self.exchange_noise_source or self.exchange_init_source)), \
+            "--lkp_mean is not combinable with the source-replacing flags"
         # Control experiment (paper Table 6, single-scale vs multi-scale):
         # restricts photo2sketch_net's key/value at layer i to only that
         # layer's own proxy p~^i instead of the full concatenated proxy set.
@@ -1037,18 +1055,34 @@ class VisualVisualPromptLearner(nn.Module):
             # drop-in replacements for AttentionPooling (same forward(token_query,
             # sequence_key, sequence_value) signature), so no other code path
             # needs to know which one it is calling.
-            if self.lkp_qformer:
-                attn_pooling_photo = QFormerPooling(hidden_size=p_dim, num_attention_heads=8)
-            elif self.lkp_slot_attention:
-                attn_pooling_photo = SlotAttentionPooling(hidden_size=p_dim, num_iters=self.lkp_slot_iters)
-            else:
-                attn_pooling_photo = AttentionPooling(hidden_size=p_dim, num_attention_heads=8)
-            attn_pooling_photo_nets = _get_clones(attn_pooling_photo, self.cross_layer)
+            def _build_photo_lkp():
+                if self.lkp_qformer:
+                    proto = QFormerPooling(hidden_size=p_dim, num_attention_heads=8)
+                elif self.lkp_slot_attention:
+                    proto = SlotAttentionPooling(hidden_size=p_dim, num_iters=self.lkp_slot_iters)
+                else:
+                    proto = AttentionPooling(hidden_size=p_dim, num_attention_heads=8)
+                nets = _get_clones(proto, self.cross_layer)
+                tokens = _make_proxy_tokens(
+                    self.proxy_init, self.n_proxy, p_dim, dtype,
+                    [self.cross_prompts_photo[i] for i in range(self.cross_layer)],
+                )
+                return nets, tokens
 
-            photo_proxy_token = _make_proxy_tokens(
-                self.proxy_init, self.n_proxy, p_dim, dtype,
-                [self.cross_prompts_photo[i] for i in range(self.cross_layer)],
-            )
+            # Same draws, same order as before this was a helper.
+            attn_pooling_photo_nets, photo_proxy_token = _build_photo_lkp()
+
+            if self.lkp_seed is not None:
+                # --lkp_seed: the build above has ALREADY consumed its share of
+                # the global stream, so every module built after this point is
+                # unchanged. The re-draw happens inside fork_rng (CPU stream
+                # restored on exit; modules are built on CPU here), so the only
+                # thing that differs between two --lkp_seed values is the LKP.
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(self.lkp_seed)
+                    attn_pooling_photo_nets, photo_proxy_token = _build_photo_lkp()
+                print(f"[CONFIG] --lkp_seed {self.lkp_seed}: Photo->Sketch LKP "
+                      f"(attn_pooling_photo_nets + photo_proxy_token) re-drawn; global RNG untouched.")
 
             free_source = None
             if self.exchange_free_source:
@@ -1069,7 +1103,10 @@ class VisualVisualPromptLearner(nn.Module):
             # trainable set differs.
             if (build_old_p2s and not self.exchange_no_mapper) or needs_selfrefine_mapper:
                 self.photo2sketch_net = photo2sketch_net
-            if build_old_p2s and not self.exchange_no_lkp:
+            # --lkp_mean replaces the pooling call by a plain mean, so neither the
+            # pooling modules nor their query is ever called: built above (RNG
+            # parity), not assigned here (no idle params in the optimizer).
+            if build_old_p2s and not self.exchange_no_lkp and not self.lkp_mean:
                 self.attn_pooling_photo_nets = attn_pooling_photo_nets
                 # Under --exchange_sketch_driven / --exchange_query_from_target /
                 # --exchange_sketch_retrieval the LKP query is derived from the
@@ -1081,6 +1118,22 @@ class VisualVisualPromptLearner(nn.Module):
                     self.photo_proxy_token = photo_proxy_token
                 if free_source is not None:
                     self.free_source = free_source
+
+            # Rebuttal controls. Buffers only -- no global RNG is consumed (the
+            # noise uses its own generator), so every module built after this
+            # block keeps its init.
+            if build_old_p2s and self.exchange_noise_source:
+                # One generator, seeded from --seed, drives both the fixed eval
+                # draw (taken first, here) and the per-step train draws.
+                self._noise_gen = torch.Generator().manual_seed(int(getattr(cfg, 'seed', 42)) + 1)
+                self._noise_dim = p_dim
+                self.register_buffer('noise_source_eval', self._draw_noise_source())
+            if build_old_p2s and self.exchange_init_source:
+                # Snapshot right after init (k-means layer 0 + N(0, 0.02) layers
+                # 1..cross_layer-1). Stored stacked, [cross_layer, n_ctx, dim];
+                # a buffer, so it follows .to(device) and never trains.
+                self.register_buffer('photo_init_snapshot', torch.stack(
+                    [self.cross_prompts_photo[i].detach().clone() for i in range(self.cross_layer)]))
 
             # Built LAST inside this block and only when a flag needing it is
             # on, so a run without either keeps every parameter bit-identical
@@ -1194,6 +1247,18 @@ class VisualVisualPromptLearner(nn.Module):
 
         self._freeze_gradientless_params()
 
+    def _draw_noise_source(self, device=None):
+        """--exchange_noise_source: one [cross_layer, dim] draw, LayerNorm'd per row.
+
+        Drawn on CPU from the dedicated generator (never the global stream), then
+        moved. The parameter-free LayerNorm gives every row mean 0 / variance 1
+        over the feature dim -- exactly the statistics of the real proxy, which
+        is the output of AttentionPooling's ln_2 frozen at weight=1, bias=0.
+        """
+        z = torch.randn(self.cross_layer, self._noise_dim, generator=self._noise_gen, dtype=self.dtype)
+        z = F.layer_norm(z, (self._noise_dim,))
+        return z if device is None else z.to(device)
+
     def _freeze_gradientless_params(self):
         """Mark every parameter that provably cannot receive gradient as frozen.
 
@@ -1209,10 +1274,17 @@ class VisualVisualPromptLearner(nn.Module):
         Net effect across all flags: declared trainable == actually trained.
         """
         dead = []
+        # --lkp_mean: the pooling modules are never assigned, nothing to freeze.
+        # --exchange_noise_source behaves like --exchange_free_source (LKP not
+        # called) and --exchange_init_source like --exchange_self_source (LKP
+        # called on a constant, output detached).
         if (not self.disable_exchange) and self.cross_layer > 0 and not self.exchange_no_lkp \
+                and not self.lkp_mean \
                 and (self.exchange_detach_source
                                      or self.exchange_self_source
-                                     or self.exchange_free_source):
+                                     or self.exchange_free_source
+                                     or self.exchange_noise_source
+                                     or self.exchange_init_source):
             # Output detached before the Mapper (src/hicropl.py:644-647), or the
             # module is bypassed entirely under --exchange_free_source. Guarded
             # by `not self.disable_exchange` to match the Sketch->Photo block
@@ -1384,12 +1456,27 @@ class VisualVisualPromptLearner(nn.Module):
                 # unrelated to photo -- attn_pooling_photo is skipped entirely
                 # (its output would be discarded anyway).
                 proxy_photo_flat = self.free_source
+            elif self.exchange_noise_source:
+                # c4cc Q1 / Bmg8 Q1: k/v = noise with the real proxy's per-row
+                # statistics. Fresh draw per training step; the fixed buffer in
+                # eval, so the sketch prompts are still computed once.
+                if self.training:
+                    proxy_photo_flat = self._draw_noise_source(
+                        device=self.cross_prompts_photo[0].device)
+                else:
+                    proxy_photo_flat = self.noise_source_eval
             else:
                 # Control experiment: same LKP module (attn_pooling_photo_nets),
                 # same photo_proxy_token query, but the sequence fed in is
                 # cross_prompts_sketch[i] instead of cross_prompts_photo[i] --
                 # no photo tensor enters this block at all when self_source is on.
-                pooling_source = current_sketch_prompts if self.exchange_self_source else current_photo_prompts
+                if self.exchange_self_source:
+                    pooling_source = current_sketch_prompts
+                elif self.exchange_init_source:
+                    # Frozen snapshot of the photo prompts at init (buffer).
+                    pooling_source = list(self.photo_init_snapshot)
+                else:
+                    pooling_source = current_photo_prompts
                 # --exchange_query_from_target cuts at the LKP INPUT by default
                 # (photo stays read-only, LKP keeps learning) -- same placement
                 # as --exchange_detach_lkp_input, just implied rather than
@@ -1415,6 +1502,12 @@ class VisualVisualPromptLearner(nn.Module):
                         # BEFORE the query compresses them, instead of the
                         # query distilling directly from raw, un-mixed tokens.
                         src_i = self.lkp_refine_photo_nets[i](src_i)
+                    if self.lkp_mean:
+                        # 5QT2 Q1: plain mean over the n_ctx tokens, [1, dim].
+                        # (options.py rules out every flag that would also need
+                        # a query below, so skipping it here is safe.)
+                        proxy_photo_tokens.append(src_i.mean(dim=0, keepdim=True))
+                        continue
                     if self.exchange_query_from_target:
                         # Sketch decides what to pull from photo: query is
                         # derived from THIS layer's own current sketch prompt,
@@ -1431,9 +1524,9 @@ class VisualVisualPromptLearner(nn.Module):
                     proxy_photo_tokens.append(photo_proxy_token)
                 proxy_photo_prompts = torch.cat(proxy_photo_tokens, dim=0)
                 proxy_photo_flat = proxy_photo_prompts.view(-1, proxy_photo_prompts.shape[-1])
-                if self.exchange_detach_source or self.exchange_self_source:
-                    # Branch A (or self_source control): same numeric value,
-                    # gradient cut before the Mapper.
+                if self.exchange_detach_source or self.exchange_self_source or self.exchange_init_source:
+                    # Branch A (or self_source / init_source control): same
+                    # numeric value, gradient cut before the Mapper.
                     proxy_photo_flat = proxy_photo_flat.detach()
                 if self.exchange_bottleneck_rank > 0:
                     # R -> W_down -> W_up -> R_hat, replacing R as the Mapper's

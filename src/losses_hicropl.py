@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce'):
+def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce', class_labels=None):
     """The agreement term between a clean view and its augmented view.
 
     Both inputs arrive ALREADY L2-normalized from CustomCLIP.forward, so every
@@ -19,7 +19,13 @@ def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce'):
     --lambda_aug means a very different effective weight.
     """
     if kind == 'infonce':
-        return cross_loss(f_clean, f_aug, temperature)
+        return cross_loss(f_clean, f_aug, temperature, class_labels=class_labels)
+    if kind == 'cosine_uniform':
+        # Positive side identical to 'cosine'; the ONLY addition is a negative
+        # side, the Wang & Isola uniformity term over the same 2B vectors InfoNCE
+        # takes its negatives from. t and the weight are fixed (no sweep).
+        positive = (1.0 - F.cosine_similarity(f_clean, f_aug, dim=-1)).mean()
+        return positive + UNIFORM_WEIGHT * uniformity_loss(torch.cat([f_clean, f_aug], dim=0), UNIFORM_T)
     if kind == 'mse':
         return F.mse_loss(f_clean, f_aug)
     if kind == 'l1':
@@ -29,7 +35,37 @@ def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce'):
     raise ValueError(f"unknown aug_loss_fn: {kind!r}")
 
 
-def cross_loss(feature_1, feature_2, temperature):
+# --aug_loss_fn cosine_uniform: Wang & Isola (ICML 2020) defaults, fixed by
+# decision -- no CLI flag, no sweep (sweeping on the evaluation gallery would be
+# selecting on test).
+UNIFORM_T = 2.0
+UNIFORM_WEIGHT = 1.0
+# --anchor_reg: same value the former lambda_cons was fixed to.
+LAMBDA_ANCHOR = 1.0
+
+
+def uniformity_loss(f, t=UNIFORM_T):
+    """log E_{i<j} exp(-t ||f_i - f_j||^2) for L2-normalized rows of f.
+
+    Squared distances come from 2 - 2<f_i, f_j> rather than torch.pdist: pdist
+    takes a sqrt, whose gradient is infinite at distance 0 (identical rows, e.g.
+    a duplicated image in the batch), which would turn the step into NaN.
+    """
+    sq = (2.0 - 2.0 * f @ f.t()).clamp_min(0.0)
+    iu = torch.triu_indices(f.shape[0], f.shape[0], offset=1, device=f.device)
+    return torch.logsumexp(-t * sq[iu[0], iu[1]], dim=0) - torch.log(
+        torch.tensor(float(iu.shape[1]), device=f.device, dtype=f.dtype))
+
+
+def cross_loss(feature_1, feature_2, temperature, class_labels=None):
+    """NT-Xent over the 2B rows of [feature_1; feature_2]; row i's positive is i+-B.
+
+    class_labels (optional, [B], the class of pair i): when given, every OTHER
+    row of the same class is removed from the softmax denominator (logit set to
+    -inf), so same-class instances are no longer pushed apart. The positive is
+    never masked, so each row keeps at least one finite logit. With no
+    same-class pair in the batch the result equals the unmasked loss exactly.
+    """
     device = feature_1.device
     labels = torch.cat([torch.arange(len(feature_1)) for _ in range(2)], dim=0)
     labels = (labels.unsqueeze(0) == labels.unsqueeze(1)).float()
@@ -40,6 +76,13 @@ def cross_loss(feature_1, feature_2, temperature):
     features = torch.cat((feature_1, feature_2), dim=0)  # (2*B, Feat_dim)
 
     similarity_matrix = torch.matmul(features, features.T)  # (2*B, 2*B)
+    if class_labels is not None:
+        cls = class_labels.to(device).reshape(-1)
+        cls = torch.cat([cls, cls], dim=0)
+        same_class_not_positive = (cls.unsqueeze(0) == cls.unsqueeze(1)) & ~labels.bool()
+        # `labels` is True on the diagonal and on the paired positive, so neither
+        # is masked here; the diagonal is dropped below by `mask` as before.
+        similarity_matrix = similarity_matrix.masked_fill(same_class_not_positive, float('-inf'))
 
     # discard the main diagonal from both: labels and similarities matrix
     mask = torch.eye(labels.shape[0], dtype=torch.bool).to(device)
@@ -81,7 +124,10 @@ def loss_fn_hicropl(args, features, return_components=False):
         text_feat_photo, text_feat_sketch,
         photo_aug_feat, sketch_aug_feat,
         text_desc_feat_photo, text_desc_feat_sketch,
-    ) = features
+    ) = features[:12]
+    # --anchor_reg appends the frozen-CLIP features of the clean views; every
+    # other run returns exactly the 12 entries above.
+    anchor_photo_feat, anchor_sketch_feat = features[12:14] if len(features) >= 14 else (None, None)
 
     device = logits_photo.device
     label = label.to(device)
@@ -102,7 +148,9 @@ def loss_fn_hicropl(args, features, return_components=False):
         dist_neg = 1.0 - F.cosine_similarity(sketch_feat, neg_feat)
         loss_cross_modal = lambda_cross_modal * F.relu(dist_pos - dist_neg + triplet_margin).mean()
     else:
-        loss_cross_modal = lambda_cross_modal * cross_loss(sketch_feat, photo_feat, temperature)
+        align_labels = label if getattr(args, 'align_mask_same_class', False) else None
+        loss_cross_modal = lambda_cross_modal * cross_loss(sketch_feat, photo_feat, temperature,
+                                                           class_labels=align_labels)
 
     # --- L4: Cross-Entropy Loss (text - photo) + (text - sketch) ---
     loss_ce_photo = F.cross_entropy(logits_photo, label)
@@ -136,10 +184,14 @@ def loss_fn_hicropl(args, features, return_components=False):
     aug_loss_fn = getattr(args, 'aug_loss_fn', 'infonce')
     loss_aug = 0.0
     aug_terms = []
+    # A clean view and its augmented view share the class of the pair.
+    aug_labels = label if getattr(args, 'aug_mask_same_class', False) else None
     if photo_aug_feat is not None:
-        aug_terms.append(aug_pair_loss(photo_feat, photo_aug_feat, temperature, aug_loss_fn))
+        aug_terms.append(aug_pair_loss(photo_feat, photo_aug_feat, temperature, aug_loss_fn,
+                                       class_labels=aug_labels))
     if sketch_aug_feat is not None:
-        aug_terms.append(aug_pair_loss(sketch_feat, sketch_aug_feat, temperature, aug_loss_fn))
+        aug_terms.append(aug_pair_loss(sketch_feat, sketch_aug_feat, temperature, aug_loss_fn,
+                                       class_labels=aug_labels))
     if aug_terms:
         loss_aug = lambda_aug * sum(aug_terms)
 
@@ -157,9 +209,18 @@ def loss_fn_hicropl(args, features, return_components=False):
 
     # Absent terms stay python floats and are never added: 'template' and
     # 'desc_only' must not carry a zero tensor with a grad_fn into total.
+    loss_anchor = 0.0
+    if anchor_photo_feat is not None:
+        # Ported from the consistency loss of commit aa462fc (image-only).
+        loss_anchor = LAMBDA_ANCHOR * (
+            (1.0 - F.cosine_similarity(photo_feat, anchor_photo_feat, dim=-1)).mean()
+            + (1.0 - F.cosine_similarity(sketch_feat, anchor_sketch_feat, dim=-1)).mean())
+
     total = loss_cross_modal + loss_ce
     if torch.is_tensor(loss_aug):
         total = total + loss_aug
+    if torch.is_tensor(loss_anchor):
+        total = total + loss_anchor
     if torch.is_tensor(loss_text):
         total = total + loss_text
     if return_components:
@@ -168,5 +229,6 @@ def loss_fn_hicropl(args, features, return_components=False):
             'loss_ce': loss_ce,
             'loss_aug': loss_aug,
             'loss_text': loss_text,
+            **({'loss_anchor': loss_anchor} if torch.is_tensor(loss_anchor) else {}),
         }
     return total

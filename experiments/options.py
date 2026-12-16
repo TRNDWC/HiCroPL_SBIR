@@ -3,6 +3,13 @@ import argparse
 parser = argparse.ArgumentParser(description='Sketch-based OD')
 
 parser.add_argument('--exp_name', type=str, default='LN_prompt')
+parser.add_argument('--seed', type=int, default=42,
+                    help='Global seed (pl.seed_everything + the DataLoader generator). Default 42 = '
+                         'the value that used to be hard-coded, so a run without this flag is '
+                         'bit-identical to before. Any other value appends "_s<seed>" to --exp_name '
+                         '(unless it already ends with it), so runs that differ only in seed never '
+                         'share a saved_models/ or tb_logs/ directory -- the trainer resumes from '
+                         'saved_models/<exp_name>/last.ckpt when it exists.')
 
 # --------------------
 # DataLoader Options
@@ -125,6 +132,11 @@ parser.add_argument('--lkp_perceiver_refine', action='store_true', help='LKP var
 parser.add_argument('--lkp_qformer', action='store_true', help='LKP variant (Q-Former-style, BLIP-2/arXiv:2301.12597): replaces AttentionPooling with QFormerPooling (src/hicropl.py) at the Photo->Sketch LKP call site -- same forward(token_query, sequence_key, sequence_value) signature, so no other code changes. Two cross-attention rounds into the layer\'s raw photo tokens, with one self-attention round over the query/proxy tokens themselves in between, so multiple proxy tokens (--n_proxy > 1) can specialize against each other instead of independently reading the same source; with --n_proxy 1 (default) the middle self-attention step is a no-op on a single token, so this variant is expected to matter mainly combined with --n_proxy > 1. Adds roughly 2x an AttentionPooling\'s params per layer plus one extra self-attention. Mutually exclusive with --lkp_perceiver_refine/--lkp_slot_attention and with the same --exchange_* flags as --lkp_perceiver_refine (see its help). Freely combinable with --exchange_detach_source/--exchange_detach_lkp_input/--exchange_query_from_target/--mapper_single_scale/--n_proxy/--proxy_init.')
 parser.add_argument('--lkp_slot_attention', action='store_true', help='LKP variant (Slot Attention, Locatello et al. 2020/arXiv:2006.15055): replaces AttentionPooling with SlotAttentionPooling (src/hicropl.py) at the Photo->Sketch LKP call site -- same call signature. Key difference from ordinary attention: weights are normalized ACROSS the proxy/slot dimension (slots COMPETE for each source token) instead of across the source tokens, combined with a --lkp_slot_iters-step GRU-based iterative refinement (paper default 3). token_query seeds the slots\' initial value (so --proxy_init/--exchange_query_from_target still apply) instead of the paper\'s random init. With --n_proxy 1 (default) there is only one slot so the competitive softmax has nothing to compete against (reduces to a plain normalized average) -- expected to matter mainly combined with --n_proxy > 1, same caveat as --lkp_qformer. Mutually exclusive with --lkp_perceiver_refine/--lkp_qformer and with the same --exchange_* flags as --lkp_perceiver_refine (see its help). Freely combinable with --exchange_detach_source/--exchange_detach_lkp_input/--exchange_query_from_target/--mapper_single_scale/--n_proxy/--proxy_init.')
 parser.add_argument('--lkp_slot_iters', type=int, default=3, help='Number of iterative slot-attention refinement steps for --lkp_slot_attention (default 3, matches the original paper). No effect without --lkp_slot_attention.')
+# ---- Rebuttal controls (WWW'27 submission 5974) --------------------------------
+parser.add_argument('--exchange_noise_source', action='store_true', help='Control (reviewer c4cc Q1, Bmg8 Q1): in the Photo->Sketch block, the proxy set fed as key/value to photo2sketch_net is replaced by Gaussian NOISE instead of the LKP output over the photo prompts. TRAIN: a fresh N(0,1) draw at every forward, from a dedicated CPU torch.Generator (seeded from --seed), so the global RNG stream is untouched. EVAL: one fixed draw, stored as a buffer at construction, so the sketch prompts are still "computed once" as in the paper. Each row is passed through a parameter-free LayerNorm so its per-token mean/variance match the real proxy exactly (the real proxy is the output of the frozen ln_2 of AttentionPooling, weight=1/bias=0 under --exchange_detach_source). The LKP is skipped entirely (still constructed, then frozen -- same treatment as --exchange_free_source). Mapper param count unchanged. Mutually exclusive with every other source-replacing flag and every LKP variant.')
+parser.add_argument('--exchange_init_source', action='store_true', help='Control (reviewer c4cc / Bmg8 Q1): the LKP pools a SNAPSHOT of the photo prompts taken right after initialization (registered as a buffer, never updated) instead of the live, trained photo prompts. Same LKP module, same query, same Mapper, proxy detached before the Mapper exactly like --exchange_detach_source, LKP frozen. Isolates whether what the photo branch has LEARNED matters, vs. any fixed structured input. Interpretation caveat: layer 0 of the snapshot is the k-means centroid of real photo patch embeddings (it already carries photo content), layers 1..cross_layer-1 are fixed N(0, 0.02) draws. Mutually exclusive with --exchange_detach_source (implied), --exchange_free_source, --exchange_self_source, --exchange_noise_source and every LKP variant.')
+parser.add_argument('--lkp_mean', action='store_true', help='Control (reviewer 5QT2 Q1): replace the attention pooling of the Photo->Sketch LKP with a plain MEAN over the n_ctx photo prompt tokens of each layer (no LayerNorm added -- the Mapper already applies ln_1 after linear_k/linear_v). attn_pooling_photo_nets and photo_proxy_token are still constructed (RNG stream unchanged) but not assigned, so they contribute no params. Combine with --exchange_detach_source for the paper configuration. Requires --n_proxy 1. Mutually exclusive with --exchange_no_lkp, the LKP variants, the source-replacing flags, --exchange_query_from_target, --exchange_sketch_driven, --exchange_sketch_retrieval, --exchange_detach_lkp_input and --lkp_seed.')
+parser.add_argument('--lkp_seed', type=int, default=None, help='Control (reviewer QSff Q2): re-draw ONLY the Photo->Sketch LKP init (attn_pooling_photo_nets + photo_proxy_token) from this seed, keeping every other parameter, the data order and the k-means init exactly as under --seed. Implemented with torch.random.fork_rng, so the global RNG stream is untouched: with --lkp_seed unset the run is bit-identical to before, and two runs differing only in --lkp_seed differ only in the LKP. The original semantics are kept (one prototype deep-copied to every layer; --proxy_init randn = one draw cloned across layers). Default None = off. The Sketch->Photo LKP (only built when cross_layer < prompt_depth) is not affected.')
 parser.add_argument('--prompt_branch', type=str, default='both', choices=['both', 'text', 'image'],
                     help='Ablation of the prompt design -- which modality keeps LEARNABLE prompts. '
                          '"both" (default) = unchanged. "text" = text prompts only: vision_depth is '
@@ -140,7 +152,7 @@ parser.add_argument('--prompt_branch', type=str, default='both', choices=['both'
                          'filter, so no idle params appear. Combine with --disable_exchange for the '
                          '"Text/Image Prompt (w/o exchange)" cell.')
 parser.add_argument('--aug_loss_fn', type=str, default='infonce',
-                    choices=['infonce', 'mse', 'l1', 'cosine'],
+                    choices=['infonce', 'mse', 'l1', 'cosine', 'cosine_uniform'],
                     help='Which agreement term loss_aug uses between a clean view and its '
                          'augmented view. Both features are already L2-normalized, so the four are '
                          'directly swappable. "infonce" (default) = the original cross_loss, the '
@@ -152,7 +164,36 @@ parser.add_argument('--aug_loss_fn', type=str, default='infonce',
                          'contributes ~400x less than infonce, i.e. it is close to no aug at all. '
                          'Use the LOSS_FP aug_share log line to pick a --lambda_aug that matches '
                          'the share infonce gets, if the goal is comparing loss SHAPES rather than '
-                         'loss magnitudes. No effect under --disable_aug_branch.')
+                         'loss magnitudes. No effect under --disable_aug_branch. '
+                         '"cosine_uniform" (reviewer 5QT2 W1) = the cosine positive term PLUS the '
+                         'uniformity loss of Wang & Isola (ICML 2020), '
+                         'log E_{i<j} exp(-t ||f_i - f_j||^2) over the 2B clean+augmented vectors '
+                         '(the same set InfoNCE draws its negatives from), with t=2 and weight 1 '
+                         'fixed in src/losses_hicropl.py (no flag, no sweep). Changes ONLY the '
+                         'negative side relative to "cosine".')
+parser.add_argument('--align_mask_same_class', action='store_true',
+                    help='Control (reviewer 5QT2 Q2, eq. 10): in the sketch-photo InfoNCE '
+                         '(loss_cross_modal), drop every same-class pair except the paired '
+                         'positive from the softmax denominator, so other photos/sketches of the '
+                         'anchor\'s class are no longer pushed away. The positive and every '
+                         'other-class negative are unchanged; with no same-class pair in the batch '
+                         'the loss is identical to the default. Not available with the triplet '
+                         'loss (--eval_mode fine_grained / --use_triplet_l1).')
+parser.add_argument('--aug_mask_same_class', action='store_true',
+                    help='Control (reviewers QSff W1, Bmg8 Q2): same masking as '
+                         '--align_mask_same_class, applied to the augmentation-branch InfoNCE '
+                         '(loss_aug). Requires --aug_loss_fn infonce.')
+parser.add_argument('--anchor_reg', action='store_true',
+                    help='Control (reviewer Bmg8 Q2): anchor regularizer instead of the '
+                         'uniformity regularizer. A separate, fully frozen vanilla CLIP '
+                         '(clip_trainer=CoOp, vision_depth=0, no prompts, no trainable param) '
+                         'encodes the clean photo and sketch; loss_anchor = '
+                         '(1 - cos(photo_feat, frozen_photo_feat)) + '
+                         '(1 - cos(sketch_feat, frozen_sketch_feat)), batch-averaged, weight 1.0 '
+                         'fixed in src/losses_hicropl.py (same value as the former lambda_cons). '
+                         'Images only, mirroring loss_aug, which is image-only. Ported from the '
+                         'consistency loss of commit aa462fc. REPLACES the augmentation branch, so '
+                         'it requires --disable_aug_branch.')
 parser.add_argument('--aug_side', type=str, default='both', choices=['both', 'photo', 'sketch'],
                     help='Ablation of the augmentation branch -- which side keeps its InfoNCE term. '
                          '"both" (default) = unchanged, loss_aug = cross_loss(photo, photo_aug) + '
@@ -344,3 +385,56 @@ if opts.exchange_linear_projection:
             "--exchange_linear_projection is not combinable with --disable_exchange: this flag "
             "IS the Photo->Sketch mechanism, replacing the old one."
         )
+
+# ---- Rebuttal controls: combination guards -------------------------------------
+# Every flag below either REPLACES the Photo->Sketch LKP call site or redefines
+# what it pools, so each must be the only one doing so; otherwise the forward()
+# if/elif chain would silently honour one and ignore the other while the run
+# name claims both.
+_LKP_VARIANTS = ('lkp_perceiver_refine', 'lkp_qformer', 'lkp_slot_attention')
+_OTHER_P2S_MECHANISMS = ('exchange_query_from_target', 'exchange_sketch_driven',
+                         'exchange_sketch_retrieval', 'exchange_linear_projection',
+                         'propagator_sketch_queried')
+for _flag, _incompatible in (
+    ('exchange_noise_source', ('exchange_detach_source', 'exchange_free_source', 'exchange_self_source',
+                               'exchange_init_source', 'exchange_no_lkp', 'exchange_detach_lkp_input',
+                               'lkp_mean') + _LKP_VARIANTS + _OTHER_P2S_MECHANISMS),
+    ('exchange_init_source', ('exchange_detach_source', 'exchange_free_source', 'exchange_self_source',
+                              'exchange_noise_source', 'exchange_no_lkp', 'exchange_detach_lkp_input',
+                              'lkp_mean') + _LKP_VARIANTS + _OTHER_P2S_MECHANISMS),
+    ('lkp_mean', ('exchange_free_source', 'exchange_self_source', 'exchange_noise_source',
+                  'exchange_init_source', 'exchange_no_lkp', 'exchange_detach_lkp_input')
+                 + _LKP_VARIANTS + _OTHER_P2S_MECHANISMS),
+):
+    if getattr(opts, _flag):
+        for _other in _incompatible:
+            if getattr(opts, _other, False):
+                raise ValueError(f"--{_flag} is not combinable with --{_other}: both decide what the "
+                                 "Photo->Sketch block feeds to the Mapper, only one can take effect.")
+        if opts.disable_exchange:
+            raise ValueError(f"--{_flag} has no effect under --disable_exchange (the Photo->Sketch "
+                             "block never runs).")
+        if opts.n_proxy != 1:
+            raise ValueError(f"--{_flag} requires --n_proxy 1.")
+if opts.lkp_seed is not None:
+    if opts.disable_exchange:
+        raise ValueError("--lkp_seed has no effect under --disable_exchange (no LKP is built).")
+    for _other in ('exchange_no_lkp', 'exchange_free_source', 'exchange_noise_source', 'lkp_mean',
+                   'exchange_linear_projection', 'propagator_sketch_queried'):
+        if getattr(opts, _other, False):
+            raise ValueError(f"--lkp_seed has no effect with --{_other}: the Photo->Sketch LKP is "
+                             "not used, so re-seeding it changes nothing while the run name "
+                             "claims otherwise.")
+if opts.aug_mask_same_class:
+    if opts.disable_aug_branch:
+        raise ValueError("--aug_mask_same_class has no effect under --disable_aug_branch.")
+    if opts.aug_loss_fn != 'infonce':
+        raise ValueError(f"--aug_mask_same_class requires --aug_loss_fn infonce (got "
+                         f"{opts.aug_loss_fn!r}): only InfoNCE has negatives to mask.")
+if opts.align_mask_same_class and opts.eval_mode == 'fine_grained':
+    raise ValueError("--align_mask_same_class has no effect with --eval_mode fine_grained (the "
+                     "alignment term is a triplet loss there, not InfoNCE).")
+if opts.anchor_reg and not opts.disable_aug_branch:
+    raise ValueError("--anchor_reg REPLACES the augmentation branch (reviewer Bmg8 Q2: anchoring "
+                     "vs. spreading), so it requires --disable_aug_branch. Note that "
+                     "--disable_aug_branch is not combinable with --aug_shared_encoder.")

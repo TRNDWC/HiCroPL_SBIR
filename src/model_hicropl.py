@@ -75,6 +75,10 @@ def _classify_group(name):
     # log_param_breakdown checks it and warns by name.
     if name.startswith('clip_aug.'):
         return ('backbone', 'aug')
+    if name.startswith('clip_anchor.'):
+        # --anchor_reg: fully frozen, so never in the trainable table; listed
+        # here only so a future unfreeze cannot land in 'ungrouped' or 'main'.
+        return ('backbone', 'anchor')
     if name.startswith('clip.') or '_encoder_photo.' in name or '_encoder_sketch.' in name \
             or name == 'logit_scale':
         return ('backbone', 'main')
@@ -1086,6 +1090,26 @@ class CustomCLIP(nn.Module):
                 self.clip_aug.ln_final.apply(unfreeze_ln)
             self.clip_aug.eval()
 
+        # --anchor_reg (reviewer Bmg8 Q2): a fully frozen vanilla CLIP whose
+        # image features anchor the prompted ones. Built LAST so the RNG stream
+        # of every module above is unchanged (load_clip_to_cpu draws random
+        # weights before the state_dict overwrites them). Not LayerNorm-split and
+        # never unfrozen: it is the pre-trained reference, nothing else.
+        self.anchor_reg = getattr(cfg, 'anchor_reg', False)
+        self.clip_anchor = None
+        if self.anchor_reg:
+            from src.utils import load_clip_to_cpu
+            cfg_anchor = copy.copy(cfg)
+            cfg_anchor.clip_trainer = 'CoOp'
+            cfg_anchor.vision_depth = 0   # genuinely prompt-free, see clip_aug above
+            self.clip_anchor = load_clip_to_cpu(cfg_anchor).to(original_device)
+            self.clip_anchor.float()
+            freeze_model(self.clip_anchor)
+            self.clip_anchor.eval()
+            n_anchor = sum(p.numel() for p in self.clip_anchor.parameters())
+            print(f"[CONFIG] --anchor_reg: frozen vanilla CLIP anchor built ({n_anchor:,} params, "
+                  f"0 trainable); loss_anchor weight fixed at 1.0.")
+
         log_dsln_fingerprint(self, self._n_ln_replaced)
 
     def train(self, mode=True):
@@ -1098,6 +1122,8 @@ class CustomCLIP(nn.Module):
         super().train(mode)
         if getattr(self, 'clip_aug', None) is not None:
             self.clip_aug.eval()
+        if getattr(self, 'clip_anchor', None) is not None:
+            self.clip_anchor.eval()
         return self
 
     def normalize_features(self, feat_prenorm):
@@ -1431,7 +1457,7 @@ class CustomCLIP(nn.Module):
             None if text_desc_feat_sketch is None else text_desc_feat_sketch.detach(),
         )
 
-        return (
+        outputs = (
             photo_feat, logits_photo,
             sketch_feat, logits_sketch,
             neg_feat, label,
@@ -1439,6 +1465,15 @@ class CustomCLIP(nn.Module):
             photo_aug_feat, sketch_aug_feat,
             text_desc_feat_photo, text_desc_feat_sketch,
         )
+        if self.clip_anchor is not None:
+            # --anchor_reg: frozen reference features of the CLEAN views. No
+            # graph needed -- the anchor has no trainable parameter.
+            with torch.no_grad():
+                a_p = self.clip_anchor.encode_image(photo_tensor.type(self.dtype))
+                a_s = self.clip_anchor.encode_image(sk_tensor.type(self.dtype))
+            outputs = outputs + (a_p / a_p.norm(dim=-1, keepdim=True),
+                                 a_s / a_s.norm(dim=-1, keepdim=True))
+        return outputs
 
 
 class HiCroPL_SBIR(pl.LightningModule):
