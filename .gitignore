@@ -5,3 +5,11 @@ src/clip/__pycache__/
 claude.md
 .gitignore
 PROMPT_FLOW.md
+Sketchy
+Sketchy_duplicates/
+Sketchy 2
+quickdraw/
+figures/
+query/
+qualitative_qd/**/*.png
+qualitative_qd/**/*.pdf
