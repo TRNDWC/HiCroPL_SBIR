@@ -1131,9 +1131,11 @@ class VisualVisualPromptLearner(nn.Module):
             if build_old_p2s and self.exchange_init_source:
                 # Snapshot right after init (k-means layer 0 + N(0, 0.02) layers
                 # 1..cross_layer-1). Stored stacked, [cross_layer, n_ctx, dim];
-                # a buffer, so it follows .to(device) and never trains.
+                # a buffer, so it follows .to(device) and never trains. At this
+                # point layer 0 sits on CLIP's device (k-means centroids) while
+                # layers 1.. are still on CPU, hence the .cpu() before stacking.
                 self.register_buffer('photo_init_snapshot', torch.stack(
-                    [self.cross_prompts_photo[i].detach().clone() for i in range(self.cross_layer)]))
+                    [self.cross_prompts_photo[i].detach().cpu().clone() for i in range(self.cross_layer)]))
 
             # Built LAST inside this block and only when a flag needing it is
             # on, so a run without either keeps every parameter bit-identical
