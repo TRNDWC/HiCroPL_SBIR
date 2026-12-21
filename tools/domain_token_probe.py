@@ -20,6 +20,13 @@ sketch tokens are initialised independently (and only sketch goes through the Ma
 they differ from each other even before training; a raw distance between them proves nothing.
 Every score is therefore compared with its distribution over --n_null untrained learners: the
 random unit is the token initialisation, not the image, so more images do not shrink this null.
+Beating untrained tokens is not enough for the swap: a trained token of the other domain can simply
+do no harm (shift ~ 0) where an untrained one pushes the feature AWAY (shift < 0). So a swap test
+counts as evidence only if the shift itself is also > 0 (class bootstrap).
+
+C. OTHER SEED (needs >= 2 checkpoints). Untrained tokens differ from trained ones in more than
+   domain, so also replace layer l by the tokens of ANOTHER SEED, once of the same domain and once
+   of the other domain. Both are trained, both foreign to the host; only the domain differs.
 
 Usage -- pass the SAME architecture flags as training; everything the script does not know
 goes to experiments/options.py. Several checkpoints (seeds) can be given at once:
@@ -118,6 +125,12 @@ def ci(b):
     return np.percentile(b, 2.5), np.percentile(b, 97.5)
 
 
+def class_subset(y, n_cls, per_class):
+    """Indices of `per_class` evenly spaced images of every class."""
+    return np.concatenate([ix[np.unique(np.linspace(0, len(ix) - 1, min(per_class, len(ix))).astype(int))]
+                           for ix in (np.where(y == c)[0] for c in range(n_cls))])
+
+
 def null_test(x, null):
     """(z, one-sided p) of x against draws of the null along axis 0. Normal approximation with
     the prediction-interval correction: probe scores are linear in the tokens and shifts are
@@ -199,6 +212,10 @@ def main():
                          '--use_text_visual_exchange, --enable_text_to_visual, --prompt_branch text, '
                          '--cross_dataset_eval).')
     assert a.n_null >= 10
+    donor_out = os.path.splitext(a.out)[0] + '_other_seed.csv'
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)  # fail now, not after an hour
+    for path in (a.out, donor_out):
+        open(path, 'a').close()
     opts.backbone = 'ViT-B/32'
     if opts.prompt_branch == 'image':
         opts.language_depth = 0  # as in experiments/hicropl_prompt.py
@@ -294,13 +311,19 @@ def main():
 
     # ---- B. swap, per checkpoint
     boot = ClassBootstrap(n_unseen)
-    rows, tops = [], []
-    for ckpt in a.ckpts:
-        tag = os.path.basename(ckpt)
+    rows, tops, donor_rows = [], [], []
+
+    def load(ckpt):
         state = torch.load(ckpt, map_location='cpu', weights_only=False)
         model.load_state_dict(state['state_dict'], strict=True)
         model.eval()
-        toks, vit = get_tokens(custom.visual_visual_learner), custom.clip.visual
+        return {s: [t.clone() for t in v] for s, v in get_tokens(custom.visual_visual_learner).items()}
+
+    trained = [load(c) for c in a.ckpts]
+    for ck_i, ckpt in enumerate(a.ckpts):
+        tag = os.path.basename(ckpt)
+        toks, vit = load(ckpt), custom.clip.visual
+        donors = [j for j in range(len(a.ckpts)) if j != ck_i]
         assert len(toks['photo']) == len(toks['sketch']) == depth
         sc = token_scores(toks)
         gap = (sc[:, 1] - sc[:, 0]) / 2
@@ -361,18 +384,20 @@ def main():
                 sh, dm, _ = res[(s, c, 'all')]
                 print(f'    {s:6s} encoder, {c} ALL layers: shift {sh.mean():+.3f}, dmAP {100 * dm.mean():+.2f}')
         del feats
+        subs = {s: class_subset(labels[s].numpy(), n_unseen, a.null_per_class) for s in SIDES}
+        ap_sub = retrieval(base['sketch'][subs['sketch']].to(device), base['photo'][subs['photo']].to(device),
+                           yq[subs['sketch']], yg[subs['photo']], 0, 1)[0].mean()
 
         # Swap null: the same swap, but with the other domain's tokens of untrained learners
         spec, null_shift, z, p_raw = {}, {}, {}, []
         for s in SIDES:
-            y_all, o = labels[s].numpy(), OTHER[s]
-            sub = np.concatenate([ix[np.unique(np.linspace(0, len(ix) - 1, min(a.null_per_class, len(ix))).astype(int))]
-                                  for ix in (np.where(y_all == c)[0] for c in range(n_unseen))])
+            y_all, o, sub = labels[s].numpy(), OTHER[s], subs[s]
             d = centroid[OTHER[s]] - centroid[s]
             d = (d / (d @ d)).to(device)
             acc = np.zeros((a.n_null, depth))
             ctrl = np.zeros((depth, len(sub)))  # per image, averaged over the null draws
             at = 0
+            foreign = {(l, j, dom): [] for l in [*range(depth), 'all'] for j in donors for dom in SIDES}
             with active_domain(s):
                 for img, _ in loader(torch.utils.data.Subset(val[s], sub.tolist())):
                     f0, bodies = run(vit, embed(vit, img.to(device)), toks[s], keep=True)
@@ -383,14 +408,32 @@ def main():
                             v = ((run(vit, bodies[l], t, start=l)[0] - f0) @ d).cpu().numpy()
                             acc[j, l] += v.sum() / len(sub)
                             ctrl[l, at:at + len(v)] += v / a.n_null
+                    for (l, j, dom), v in foreign.items():
+                        t = list(trained[j][dom])
+                        if l != 'all':
+                            t = toks[s][:l] + [t[l]] + toks[s][l + 1:]
+                        k = 0 if l == 'all' else l
+                        v.append(run(vit, bodies[k], t, start=k)[0].cpu())
                     at += len(img)
                     print(f'  {tag} {s} null {at}/{len(sub)}', flush=True)
+            for (l, j, dom), v in foreign.items():
+                f = torch.cat(v)
+                fo = base[o][subs[o]]
+                q, g = (fo, f) if s == 'photo' else (f, fo)
+                ap_f = retrieval(q.to(device), g.to(device), yq[subs['sketch']], yg[subs['photo']], 0, 1)[0].mean()
+                donor_rows.append(dict(encoder=s, layer=l if l == 'all' else l + 1, host=tag, host_id=ck_i, donor_id=j,
+                                       donor=os.path.basename(a.ckpts[j]), donor_domain=dom,
+                                       shift=((f - base[s][sub]) @ d.cpu()).mean().item(),
+                                       dmap=100 * (ap_sub - ap_f),
+                                       init_sd='' if l == 'all' else acc[:, l].std(ddof=1)))
             swap = np.stack([res[(s, 'swap', l)][0][sub] for l in range(depth)])
             z[s], p = null_test(swap.mean(1), acc)
-            p_raw.append(p)
+            positive = [ci(boot(res[(s, 'swap', l)][0], y_all))[0] > 0 for l in range(depth)]
+            p_raw.append(np.where(positive, p, 1.0))
             null_shift[s] = acc
             for l in range(depth):
-                spec[s, l] = boot(swap[l] - ctrl[l], y_all[sub])
+                # the part of the shift that exceeds BOTH untrained tokens and no change at all
+                spec[s, l] = np.minimum(boot(swap[l] - ctrl[l], y_all[sub]), boot(swap[l], y_all[sub]))
         p_adj = dict(zip(SIDES, holm(np.concatenate(p_raw)).reshape(2, depth)))
 
         y_ap = labels['sketch'].numpy()
@@ -424,10 +467,12 @@ def main():
         ok = [r for r in ck_rows if r['n_evidence'] >= 2]
         tops.append({k: max(ok, key=lambda r: r[k])['layer'] if ok else '-' for k in ('gap', 'spec_mean', 'dmap_mean')})
 
-        with open(a.out, 'w', newline='') as fh:  # rewritten after each checkpoint
-            wr = csv.DictWriter(fh, fieldnames=list(rows[0]))
-            wr.writeheader()
-            wr.writerows(rows)
+        for path, table in ((a.out, rows), (donor_out, donor_rows)):  # rewritten after each checkpoint
+            if table:
+                with open(path, 'w', newline='') as fh:
+                    wr = csv.DictWriter(fh, fieldnames=list(table[0]))
+                    wr.writeheader()
+                    wr.writerows(table)
 
     print('\n=== Most domain-specific layer per checkpoint (by probe gap / specific shift / dmAP of swap;\n'
           '    only layers with >= 2/3 significant tests compete, "-" = no such layer)')
@@ -441,11 +486,36 @@ def main():
             cell = lambda k: f"{np.mean([r[k] for r in rs]):+7.3f}+-{np.std([r[k] for r in rs], ddof=1):.3f}"
             print(f"{l + 1:5d} {cell('gap')} {cell('spec_mean')} {cell('dmap_mean')}    "
                   f"{[r['n_evidence'] for r in rs]}")
-    print(f'\nSaved {a.out}')
+        print_donors(donor_rows, a.null_per_class)
+    print(f'\nSaved {a.out}' + (f' and {donor_out}' if donor_rows else ''))
+
+
+def print_donors(rows, per_class):
+    """Other-domain minus same-domain token, both from another seed. The pairs share seeds, so they
+    are not independent and k/n alone reaches n/n on pure noise. z = diff over its SD if tokens
+    varied between seeds as much as untrained ones do (2 tokens, averaged over n seeds)."""
+    n_seeds = len({r['host_id'] for r in rows})
+    print(f'\n=== C. Tokens of another seed: same domain vs other domain (dmAP on {per_class} images per class, mAP@all)\n'
+          '    carries its domain beyond being "a trained token": shift diff > 0 in ALL pairs AND z >= 3')
+    print('encoder layer | shift: same   other    diff  pairs>0 | dmAP: same   other    diff  pairs>0 |  z (shift)')
+    val = {(r['encoder'], r['layer'], r['host_id'], r['donor_id'], r['donor_domain']): r for r in rows}
+    for s in SIDES:
+        for l in dict.fromkeys(r['layer'] for r in rows):
+            pairs = [k[2:4] for k in val if k[0] == s and k[1] == l and k[4] == s]
+            line = f'{s:7s} {l!s:>5} |'
+            for m, fmt in (('shift', '+8.3f'), ('dmap', '+8.2f')):
+                same, other = (np.array([val[(s, l) + p + (dom,)][m] for p in pairs]) for dom in (s, OTHER[s]))
+                line += (f'  {same.mean():{fmt}}{other.mean():{fmt}}{(other - same).mean():{fmt}}'
+                         f'   {(other > same).sum()}/{len(pairs)}   |')
+                if m == 'shift' and l != 'all':
+                    sd = np.mean([val[(s, l) + p + (s,)]['init_sd'] for p in pairs])
+                    z = f'{(other - same).mean() / (sd * math.sqrt(2 / n_seeds)):+7.1f}'
+            print(line + ('      -' if l == 'all' else z))
 
 
 def print_table(rows):
-    """z: distance from the untrained-token null in SDs; * = p < 0.05 after Holm correction."""
+    """z: distance from the untrained-token null in SDs; * = p < 0.05 after Holm correction
+    and, for the swaps, a shift that is itself > 0."""
     star = lambda p: '*' if p < 0.05 else ' '
     side_head = '| {:<49}'
     print('layer | A. probe: acc    gap  untrained      z   '
