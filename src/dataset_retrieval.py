@@ -205,6 +205,25 @@ GENERALIZED_CLASSES = {
     ],
 }
 
+def dev_classes(opts):
+    """--dev_split N: N seen classes held out as pseudo-unseen validation classes.
+
+    Drawn with a fixed RNG of its own, so every --seed shares the same split and the
+    global RNG is untouched. None when the flag is off. The real test classes
+    (UNSEEN_CLASSES) are in neither the training nor the dev side.
+    """
+    n = getattr(opts, 'dev_split', 0) or 0
+    if n <= 0:
+        return None
+    unseen = UNSEEN_CLASSES[opts.dataset]
+    seen = sorted(c for c in os.listdir(os.path.join(opts.data_dir, 'sketch'))
+                  if not c.startswith('.') and c not in unseen)
+    if n >= len(seen):
+        raise ValueError(f'--dev_split {n} leaves no training class ({len(seen)} seen classes)')
+    pick = np.random.RandomState(0).choice(len(seen), n, replace=False)
+    return sorted(seen[i] for i in pick)
+
+
 class Sketchy(torch.utils.data.Dataset):
 
     def __init__(self, opts, transform, mode='train', used_cat=None, return_orig=False,
@@ -249,10 +268,11 @@ class Sketchy(torch.utils.data.Dataset):
             else:
                 self.all_categories = sorted(self.all_categories)
         else:
+            dev = dev_classes(self.opts)
             if mode == 'train':
-                self.all_categories = sorted(set(self.all_categories) - set(unseen_classes))  # sorted!
+                self.all_categories = sorted(set(self.all_categories) - set(unseen_classes) - set(dev or []))  # sorted!
             else:  # mode == 'val'
-                self.all_categories = sorted(unseen_classes)  # sorted!
+                self.all_categories = sorted(dev or unseen_classes)  # sorted!
 
         self.all_sketches_path = []
         self.all_photos_path = {}
@@ -431,6 +451,12 @@ class ValidDataset(torch.utils.data.Dataset):
         else:
             dataset_key = self.args.dataset if hasattr(self.args, 'dataset') else 'sketchy_1'
         unseen_classes = UNSEEN_CLASSES.get(dataset_key, UNSEEN_CLASSES['sketchy_1'])
+
+        dev = dev_classes(self.args)
+        if dev:
+            unseen_classes = dev
+            print(f"[dev_split] {mode}: validating on {len(dev)} held-out SEEN classes, "
+                  f"not on the test classes: {dev}")
 
         if cross_dataset_eval:
             source_key = self.args.dataset if hasattr(self.args, 'dataset') else 'sketchy_1'

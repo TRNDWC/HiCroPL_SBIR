@@ -341,3 +341,7 @@ if __name__ == '__main__':
         trainer.fit(model, train_loader, val_loader, ckpt_path=ckpt_path)
     else:
         trainer.fit(model, train_loader, [val_sketch_loader, val_photo_loader], ckpt_path=ckpt_path)
+    if opts.save_final:
+        final_path = f'saved_models/{opts.exp_name}/final/epochs={opts.epochs}.ckpt'
+        trainer.save_checkpoint(final_path, weights_only=True)
+        print(f'[CONFIG] --save_final: {final_path}')

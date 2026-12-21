@@ -23,6 +23,15 @@ parser.add_argument('--data_dir', type=str, default='/isize2/sain/data/Sketchy/'
 parser.add_argument('--max_size', type=int, default=224)
 parser.add_argument('--nclass', type=int, default=10)
 parser.add_argument('--data_split', type=float, default=-1.0)
+parser.add_argument('--dev_split', type=int, default=0,
+                    help='Hold out this many SEEN classes (fixed choice, independent of --seed) as '
+                         'pseudo-unseen validation classes: training excludes them and validation / '
+                         'checkpoint selection runs on them INSTEAD of the test classes. For design '
+                         'decisions; its numbers are not comparable to the ZS-SBIR benchmark. '
+                         '0 (default) = off.')
+parser.add_argument('--save_final', action='store_true',
+                    help='Also save the weights after the last epoch to '
+                         'saved_models/<exp_name>/final/ (default: best epoch only).')
 parser.add_argument('--gzs_eval', action='store_true',
                     help='NON-STANDARD GZS eval (kept for backward compat, prefer --eval_mode_gzs): '
                          'mix a fixed, hand-picked SEEN-class subset '
@@ -211,6 +220,11 @@ parser.add_argument('--text_to_visual_sketch_only', action='store_true', help='M
 parser.add_argument('--ctx_init', type=str, default='a photo of a', help='Initial text context for photo prompt learner')
 parser.add_argument('--ctx_init_sketch', type=str, default='a sketch of a', help='Initial text context for sketch prompt learner')
 parser.add_argument('--temperature', type=float, default=0.07, help='Temperature for InfoNCE Loss')
+parser.add_argument('--cross_modal_loss', type=str, default='joint', choices=['joint', 'bidirectional'],
+                    help='Sketch-photo alignment term. "joint" (default, unchanged): NT-Xent over the 2B '
+                         'rows [sketch; photo], negatives from both domains. "bidirectional": NT-Xent of '
+                         'SeCo-SBIR (Eq. 13-15), sketch->photo and photo->sketch averaged, negatives '
+                         'from the other domain only.')
 parser.add_argument('--lambda_cross_modal', type=float, default=1.0, help='Weight for sketch-photo InfoNCE alignment')
 parser.add_argument('--lambda_ce', type=float, default=1.0, help='Weight for prompted visual-text classification loss')
 parser.add_argument('--lambda_aug', type=float, default=1.0, help='Weight for the augmentation-branch InfoNCE loss, i.e. lambda_aug * (InfoNCE(photo, photo_aug) + InfoNCE(sketch, sketch_aug)). One weight for both terms. Default 1.0 reproduces the behaviour from before this flag existed. Setting 0.0 zeroes the loss but STILL builds clip_aug, still runs its two forward passes, and still leaves its params in the optimizer receiving zero gradient -- use --disable_aug_branch instead for a clean removal (no second backbone, no augmented tensors from the dataset, no idle params in the log).')
@@ -386,6 +400,15 @@ if opts.exchange_linear_projection:
             "IS the Photo->Sketch mechanism, replacing the old one."
         )
 
+if opts.dev_split:
+    for _other in ('gzs_eval', 'eval_mode_gzs', 'eval_mode_gzs_ocean', 'eval_mode_gzs_drclip',
+                   'cross_dataset_eval'):
+        if getattr(opts, _other, False):
+            raise ValueError(f"--dev_split is not combinable with --{_other}: both redefine the "
+                             "validation classes.")
+    if opts.data_split > 0 or opts.eval_mode == 'fine_grained':
+        raise ValueError("--dev_split requires category mode and no --data_split.")
+
 # ---- Rebuttal controls: combination guards -------------------------------------
 # Every flag below either REPLACES the Photo->Sketch LKP call site or redefines
 # what it pools, so each must be the only one doing so; otherwise the forward()
@@ -431,6 +454,9 @@ if opts.aug_mask_same_class:
     if opts.aug_loss_fn != 'infonce':
         raise ValueError(f"--aug_mask_same_class requires --aug_loss_fn infonce (got "
                          f"{opts.aug_loss_fn!r}): only InfoNCE has negatives to mask.")
+if opts.cross_modal_loss != 'joint' and opts.eval_mode == 'fine_grained':
+    raise ValueError("--cross_modal_loss has no effect with --eval_mode fine_grained (the alignment "
+                     "term is a triplet loss there).")
 if opts.align_mask_same_class and opts.eval_mode == 'fine_grained':
     raise ValueError("--align_mask_same_class has no effect with --eval_mode fine_grained (the "
                      "alignment term is a triplet loss there, not InfoNCE).")

@@ -101,6 +101,23 @@ def cross_loss(feature_1, feature_2, temperature, class_labels=None):
 
     return F.cross_entropy(logits, labels_target)
 
+def cross_loss_bidirectional(sketch, photo, temperature, class_labels=None):
+    """NT-Xent as in SeCo-SBIR (arXiv 2608.03120, Eq. 13-15).
+
+    Mean of the sketch->photo and photo->sketch cross-entropies over the B x B similarity
+    matrix. Unlike cross_loss, negatives come from the OTHER domain only: no
+    sketch-sketch or photo-photo pair is pushed apart. class_labels: as in cross_loss,
+    drops same-class non-matching pairs (not part of the paper).
+    """
+    sim = F.normalize(sketch, dim=1) @ F.normalize(photo, dim=1).t() / temperature
+    target = torch.arange(len(sim), device=sim.device)
+    if class_labels is not None:
+        cls = class_labels.to(sim.device).reshape(-1)
+        same = (cls.unsqueeze(0) == cls.unsqueeze(1)) & ~torch.eye(len(sim), dtype=torch.bool, device=sim.device)
+        sim = sim.masked_fill(same, float('-inf'))
+    return (F.cross_entropy(sim, target) + F.cross_entropy(sim.t(), target)) / 2
+
+
 def loss_fn_hicropl(args, features, return_components=False):
     """
     Combined Loss Function for HiCroPL-SBIR.
@@ -149,8 +166,10 @@ def loss_fn_hicropl(args, features, return_components=False):
         loss_cross_modal = lambda_cross_modal * F.relu(dist_pos - dist_neg + triplet_margin).mean()
     else:
         align_labels = label if getattr(args, 'align_mask_same_class', False) else None
-        loss_cross_modal = lambda_cross_modal * cross_loss(sketch_feat, photo_feat, temperature,
-                                                           class_labels=align_labels)
+        align_fn = {'joint': cross_loss, 'bidirectional': cross_loss_bidirectional}[
+            getattr(args, 'cross_modal_loss', 'joint')]
+        loss_cross_modal = lambda_cross_modal * align_fn(sketch_feat, photo_feat, temperature,
+                                                         class_labels=align_labels)
 
     # --- L4: Cross-Entropy Loss (text - photo) + (text - sketch) ---
     loss_ce_photo = F.cross_entropy(logits_photo, label)
