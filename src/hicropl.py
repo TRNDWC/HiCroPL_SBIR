@@ -127,6 +127,25 @@ class AttentionPooling(nn.Module):
         return token_query
 
 
+class LowRankQueryProj(nn.Module):
+    """q = B(Q x) + b with Q a FROZEN random matrix with orthonormal rows (r x d_in),
+    only B (d_out x r) and its bias train -- "freeze A, train B" of Zhu et al.,
+    Asymmetry in Low-Rank Adapters of Foundation Models (ICML 2024, Lemma 4.1 /
+    Lemma 4.5). Drop-in for nn.Linear(d_in, d_out) under --lkp_query_rank r.
+    nn.Linear's default init for B gives the same output variance as a full
+    nn.Linear(d_in, d_out) on isotropic input (both ~ Var(x)/3 per coordinate).
+    """
+
+    def __init__(self, d_in, d_out, rank):
+        super().__init__()
+        q, _ = torch.linalg.qr(torch.randn(d_in, rank))  # [d_in, r], orthonormal columns
+        self.register_buffer('Q', q.t().contiguous())     # [r, d_in], orthonormal rows
+        self.B = nn.Linear(rank, d_out)
+
+    def forward(self, x):
+        return self.B(x @ self.Q.t().to(x.dtype))
+
+
 class CrossPromptAttention(nn.Module):
     # GIỮ NGUYÊN 100% TỪ BẢN GỐC HICROPL
     def __init__(self, hidden_size, encoder_hidden_size, num_attention_heads):
@@ -803,6 +822,26 @@ class VisualVisualPromptLearner(nn.Module):
                 "--exchange_bottleneck_rank > 0 currently requires --exchange_query_from_target " \
                 "(the only variant it has been wired up for)"
 
+        # Asymmetric LKP (Zhu et al., ICML 2024): keep the LKP's own projections
+        # (MHA W_Q/W_K/W_V/W_O and both LayerNorms) frozen at their random init and
+        # train only the sketch-derived query projection sketch_query_proj.
+        # --lkp_query_rank r additionally makes that projection B.Q with Q frozen
+        # random. Both are scoped to the Photo->Sketch half of
+        # --exchange_query_from_target (options.py enforces cross_layer ==
+        # prompt_depth and rules out --exchange_detach_source, which already
+        # freezes the query projection too).
+        self.lkp_freeze_projections = getattr(cfg, 'lkp_freeze_projections', False)
+        self.lkp_query_rank = getattr(cfg, 'lkp_query_rank', 0)
+        assert self.lkp_query_rank >= 0, "--lkp_query_rank must be >= 0"
+        for _flag, _on in (('lkp_freeze_projections', self.lkp_freeze_projections),
+                           ('lkp_query_rank', self.lkp_query_rank > 0)):
+            if _on:
+                assert self.exchange_query_from_target, \
+                    f"--{_flag} requires --exchange_query_from_target"
+                assert not self.exchange_detach_source, \
+                    f"--{_flag} is not combinable with --exchange_detach_source (that flag " \
+                    "already freezes the LKP AND the query projection)"
+
         # Per-token RETRIEVAL instead of per-layer COMPRESSION. In every other
         # Photo->Sketch variant above, the LKP squashes n_ctx photo tokens down
         # to a single proxy [1, dim] (or, under --exchange_query_from_target, a
@@ -1147,9 +1186,17 @@ class VisualVisualPromptLearner(nn.Module):
             # (mutually exclusive, so no ambiguity); only --exchange_sketch_driven
             # also needs the gate.
             if build_exchange and (self.exchange_sketch_driven or self.exchange_query_from_target):
-                self.sketch_query_proj = nn.ModuleList(
-                    [nn.Linear(s_dim, p_dim) for _ in range(self.cross_layer)]
-                )
+                if self.lkp_query_rank > 0:
+                    assert self.lkp_query_rank < s_dim, \
+                        f"--lkp_query_rank must be < {s_dim} (the sketch prompt width)"
+                    self.sketch_query_proj = nn.ModuleList(
+                        [LowRankQueryProj(s_dim, p_dim, self.lkp_query_rank)
+                         for _ in range(self.cross_layer)]
+                    )
+                else:
+                    self.sketch_query_proj = nn.ModuleList(
+                        [nn.Linear(s_dim, p_dim) for _ in range(self.cross_layer)]
+                    )
                 if self.exchange_sketch_driven:
                     self.exchange_gamma = nn.Parameter(torch.zeros(self.cross_layer, dtype=dtype))
                 if self.exchange_bottleneck_rank > 0:
@@ -1316,6 +1363,11 @@ class VisualVisualPromptLearner(nn.Module):
                 # combinable with --lkp_perceiver_refine, so this only fires
                 # for --exchange_detach_source in practice.)
                 dead.append(self.lkp_refine_photo_nets)
+        if (not self.disable_exchange) and self.cross_layer > 0 and self.lkp_freeze_projections:
+            # Asymmetric LKP: the pooling module stays in the graph (gradient still
+            # flows THROUGH it into sketch_query_proj and the sketch prompt), only
+            # its own weights stop training.
+            dead.append(self.attn_pooling_photo_nets)
         n_deep = self.prompt_depth - self.cross_layer
         if (not self.disable_exchange) and n_deep > 0 and self.exchange_detach_source:
             # Same reasoning as the photo side: the sketch proxy is detached
