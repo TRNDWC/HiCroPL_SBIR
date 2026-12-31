@@ -263,8 +263,11 @@ def _is_idle(name, cfg, group):
         # Both mapping blocks are skipped entirely. The only survivors are the
         # modules the self-refine branches still call (src/hicropl.py:657-672).
         if 'photo2sketch_net' in name and (getattr(cfg, 'sketch_self_refine', False)
-                                           or getattr(cfg, 'sketch_self_refine_ln', False)):
+                                           or getattr(cfg, 'sketch_self_refine_ln', False)
+                                           or getattr(cfg, 'prompt_reparam', 'none') != 'none'):
             return None  # still live via the query side (src/hicropl.py:672)
+        if 'photo_reparam_net' in name and getattr(cfg, 'prompt_reparam', 'none') == 'separate':
+            return None  # --prompt_reparam separate: photo-side block, live via the query side
         if 'ln_selfrefine' in name:
             # Run D applies it ONLY on the k/v side, which is detached at
             # src/hicropl.py:671 -- so this LayerNorm never trains and stays at

@@ -614,6 +614,24 @@ class VisualVisualPromptLearner(nn.Module):
             "--sketch_self_refine_ln requires --disable_exchange"
         assert not (self.sketch_self_refine and self.sketch_self_refine_ln), \
             "--sketch_self_refine and --sketch_self_refine_ln are mutually exclusive"
+
+        # --prompt_reparam: coupling through a SHARED FUNCTION instead of
+        # through transferred prompt VALUES. Every prompt goes through a
+        # self-refine block Phi(x) = photo2sketch_net(x, x.detach(), x.detach())
+        # (the same block --sketch_self_refine uses), shared across layers.
+        #   sketch   : sketch prompts only (identical to --sketch_self_refine)
+        #   separate : sketch -> Phi_s, photo -> Phi_p (two independent blocks)
+        #   shared   : sketch AND photo -> the same Phi, trained by both domains
+        # --reparam_block_photo_grad (shared only): photo still goes through Phi
+        # but the photo loss does not update Phi's weights.
+        self.prompt_reparam = getattr(cfg, 'prompt_reparam', 'none') or 'none'
+        self.reparam_block_photo_grad = getattr(cfg, 'reparam_block_photo_grad', False)
+        if self.prompt_reparam != 'none':
+            assert self.disable_exchange, "--prompt_reparam requires --disable_exchange"
+            assert not (self.sketch_self_refine or self.sketch_self_refine_ln), \
+                "--prompt_reparam replaces --sketch_self_refine(_ln); pass only one"
+        assert not self.reparam_block_photo_grad or self.prompt_reparam == 'shared', \
+            "--reparam_block_photo_grad requires --prompt_reparam shared"
         # L1: init scheme for photo_proxy_token/sketch_proxy_token (the LKP
         # query). 'randn' = std=1.0 (original code, kept as default for exact
         # backward compat), 'small' = std=0.02 (matches every other tensor in
@@ -1082,7 +1100,8 @@ class VisualVisualPromptLearner(nn.Module):
         # forward() still calls it there (see the sketch_self_refine branches),
         # so it must exist even though disable_exchange is set.
         build_exchange = not self.disable_exchange
-        needs_selfrefine_mapper = self.sketch_self_refine or self.sketch_self_refine_ln
+        needs_selfrefine_mapper = (self.sketch_self_refine or self.sketch_self_refine_ln
+                                   or self.prompt_reparam != 'none')
         # BUG FIX: --propagator_sketch_queried and --exchange_linear_projection
         # both require disable_exchange=False (asserted above), so
         # build_exchange alone was True for them too -- the OLD P->S modules
@@ -1355,6 +1374,12 @@ class VisualVisualPromptLearner(nn.Module):
             self.linear_proj = nn.ModuleList(
                 [nn.Linear(p_dim, s_dim) for _ in range(self.cross_layer)])
         ######## Linear-projection baseline end ########
+
+        # --prompt_reparam separate: the photo branch gets its OWN block, built
+        # last so every module above keeps the RNG stream of a run without it.
+        if self.prompt_reparam == 'separate':
+            self.photo_reparam_net = CrossPromptAttention(
+                hidden_size=p_dim, encoder_hidden_size=p_dim, num_attention_heads=8)
 
         self._freeze_gradientless_params()
 
@@ -1713,6 +1738,25 @@ class VisualVisualPromptLearner(nn.Module):
                 sk = current_sketch_prompts[i]
                 sk_kv = self.ln_selfrefine(sk).detach()
                 current_sketch_prompts[i] = self.photo2sketch_net(sk, sk_kv, sk_kv)
+        elif self.prompt_reparam != 'none' and self.cross_layer > 0:
+            # --prompt_reparam: Phi(x) = net(x, x.detach(), x.detach()) per layer,
+            # one net shared across layers (and across domains under 'shared').
+            for i in range(self.cross_layer):
+                sk = current_sketch_prompts[i]
+                current_sketch_prompts[i] = self.photo2sketch_net(sk, sk.detach(), sk.detach())
+            if self.prompt_reparam in ('separate', 'shared'):
+                for i in range(self.cross_layer):
+                    ph = current_photo_prompts[i]
+                    if self.prompt_reparam == 'separate':
+                        current_photo_prompts[i] = self.photo_reparam_net(ph, ph.detach(), ph.detach())
+                    elif self.reparam_block_photo_grad:
+                        # Same Phi, but its weights are detached on the photo path:
+                        # the photo loss still trains the photo prompt, never Phi.
+                        frozen = {n: p.detach() for n, p in self.photo2sketch_net.named_parameters()}
+                        current_photo_prompts[i] = torch.func.functional_call(
+                            self.photo2sketch_net, frozen, (ph, ph.detach(), ph.detach()))
+                    else:
+                        current_photo_prompts[i] = self.photo2sketch_net(ph, ph.detach(), ph.detach())
         ######## Photo -> Sketch end ########
 
         ######## Sketch -> Photo mapping (deep layers [cross_layer, prompt_depth)) ########
