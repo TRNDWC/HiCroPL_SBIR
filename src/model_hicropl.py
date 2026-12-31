@@ -872,6 +872,13 @@ class CustomCLIP(nn.Module):
                 cfg_sketch, classnames, self.clip, descriptions=desc_sketch, desc_pos=desc_pos,
                 text_variant=self.text_variant)
 
+            if getattr(cfg, 'lkp_input_source', 'photo') == 'text_sketch':
+                # --lkp_input_source text_sketch: the Photo->Sketch LKP reads the
+                # sketch-domain text prompts (detached inside the learner). A
+                # callable, so the ParameterList stays registered only here.
+                self.visual_visual_learner.set_lkp_text_source(
+                    lambda: self.text_prompt_sketch.cross_prompts_text)
+
             _L = self.text_prompt_sketch
             _aux_tok = getattr(_L, 'tokenized_prompts_aux', None)
             log_desc_fingerprint(

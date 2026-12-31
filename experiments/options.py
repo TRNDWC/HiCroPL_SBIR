@@ -151,7 +151,7 @@ parser.add_argument('--lkp_slot_iters', type=int, default=3, help='Number of ite
 # ---- Rebuttal controls (WWW'27 submission 5974) --------------------------------
 parser.add_argument('--exchange_noise_source', action='store_true', help='Control (reviewer c4cc Q1, Bmg8 Q1): in the Photo->Sketch block, the proxy set fed as key/value to photo2sketch_net is replaced by Gaussian NOISE instead of the LKP output over the photo prompts. TRAIN: a fresh N(0,1) draw at every forward, from a dedicated CPU torch.Generator (seeded from --seed), so the global RNG stream is untouched. EVAL: one fixed draw, stored as a buffer at construction, so the sketch prompts are still "computed once" as in the paper. Each row is passed through a parameter-free LayerNorm so its per-token mean/variance match the real proxy exactly (the real proxy is the output of the frozen ln_2 of AttentionPooling, weight=1/bias=0 under --exchange_detach_source). The LKP is skipped entirely (still constructed, then frozen -- same treatment as --exchange_free_source). Mapper param count unchanged. Mutually exclusive with every other source-replacing flag and every LKP variant.')
 parser.add_argument('--exchange_init_source', action='store_true', help='Control (reviewer c4cc / Bmg8 Q1): the LKP pools a SNAPSHOT of the photo prompts taken right after initialization (registered as a buffer, never updated) instead of the live, trained photo prompts. Same LKP module, same query, same Mapper, proxy detached before the Mapper exactly like --exchange_detach_source, LKP frozen. Isolates whether what the photo branch has LEARNED matters, vs. any fixed structured input. Interpretation caveat: layer 0 of the snapshot is the k-means centroid of real photo patch embeddings (it already carries photo content), layers 1..cross_layer-1 are fixed N(0, 0.02) draws. Mutually exclusive with --exchange_detach_source (implied), --exchange_free_source, --exchange_self_source, --exchange_noise_source and every LKP variant.')
-parser.add_argument('--lkp_input_source', type=str, default='photo', choices=['photo', 'noise', 'param'], help='Source control that keeps the --exchange_detach_source (A1) pipeline photo prompts -> LKP (frozen) -> proxy -> sg -> Mapper -> sketch prompts and replaces ONLY the LKP input. noise: N(0,1) of the photo-prompt shape [cross_layer, n_ctx, dim], fresh per step in train (dedicated generator, global RNG untouched), one fixed buffer in eval. param: an N(0, 0.02) tensor of the same shape attached to no encoder; a constant buffer unless --lkp_input_learn. Same LKP, query, Mapper, sg and init of every other module as the matching A1 run. Requires --exchange_detach_source.')
+parser.add_argument('--lkp_input_source', type=str, default='photo', choices=['photo', 'noise', 'param', 'zeros', 'text_sketch'], help='Also valid with --exchange_query_from_target (the B4 pipeline: photo prompts -> sg -> LKP (trainable, query from sketch) -> Mapper -> sketch prompts), where it replaces the same LKP input. zeros: an all-zero buffer of the photo-prompt shape (equivalent to any constant token c*1: LayerNorm maps every constant token to its bias). text_sketch (only with --exchange_query_from_target, --cross_layer == --prompt_depth): the LKP input is text_prompt_sketch.cross_prompts_text (the learned sketch-domain text prompts, 512-d), detached; the LKP becomes AttentionPooling(512), the sketch query projection Linear(768,512) and the Mapper CrossPromptAttention(768, encoder_hidden_size=512) (its linear_k/linear_v project 512->768, as in the HiCroPL text->visual block), all built in a forked RNG stream so every other module keeps the init of the matching photo run. Source control that keeps the --exchange_detach_source (A1) pipeline photo prompts -> LKP (frozen) -> proxy -> sg -> Mapper -> sketch prompts and replaces ONLY the LKP input. noise: N(0,1) of the photo-prompt shape [cross_layer, n_ctx, dim], fresh per step in train (dedicated generator, global RNG untouched), one fixed buffer in eval. param: an N(0, 0.02) tensor of the same shape attached to no encoder; a constant buffer unless --lkp_input_learn. Same LKP, query, Mapper, sg and init of every other module as the matching A1 run. Requires --exchange_detach_source.')
 parser.add_argument('--lkp_input_learn', action='store_true', help='With --lkp_input_source param: make the LKP input a Parameter and drop the sg after the LKP, so the sketch loss trains it through the frozen LKP (LKP and its query stay frozen). Without this flag the sg would leave it gradientless, i.e. a constant.')
 parser.add_argument('--lkp_mean', action='store_true', help='Control (reviewer 5QT2 Q1): replace the attention pooling of the Photo->Sketch LKP with a plain MEAN over the n_ctx photo prompt tokens of each layer (no LayerNorm added -- the Mapper already applies ln_1 after linear_k/linear_v). attn_pooling_photo_nets and photo_proxy_token are still constructed (RNG stream unchanged) but not assigned, so they contribute no params. Combine with --exchange_detach_source for the paper configuration. Requires --n_proxy 1. Mutually exclusive with --exchange_no_lkp, the LKP variants, the source-replacing flags, --exchange_query_from_target, --exchange_sketch_driven, --exchange_sketch_retrieval, --exchange_detach_lkp_input and --lkp_seed.')
 parser.add_argument('--lkp_seed', type=int, default=None, help='Control (reviewer QSff Q2): re-draw ONLY the Photo->Sketch LKP init (attn_pooling_photo_nets + photo_proxy_token) from this seed, keeping every other parameter, the data order and the k-means init exactly as under --seed. Implemented with torch.random.fork_rng, so the global RNG stream is untouched: with --lkp_seed unset the run is bit-identical to before, and two runs differing only in --lkp_seed differ only in the LKP. The original semantics are kept (one prototype deep-copied to every layer; --proxy_init randn = one draw cloned across layers). Default None = off. The Sketch->Photo LKP (only built when cross_layer < prompt_depth) is not affected.')
@@ -460,16 +460,45 @@ if opts.lkp_seed is not None:
 if opts.lkp_input_learn and opts.lkp_input_source != 'param':
     raise ValueError("--lkp_input_learn requires --lkp_input_source param.")
 if opts.lkp_input_source != 'photo':
-    if not opts.exchange_detach_source or opts.disable_exchange:
+    # Two host pipelines: A1 (--exchange_detach_source) or B4
+    # (--exchange_query_from_target, without --exchange_detach_source).
+    _qft = opts.exchange_query_from_target and not opts.exchange_detach_source
+    if not (opts.exchange_detach_source or _qft) or opts.disable_exchange:
         raise ValueError("--lkp_input_source requires --exchange_detach_source (the A1 pipeline) "
-                         "and no --disable_exchange.")
+                         "or --exchange_query_from_target (the B4 pipeline), and no --disable_exchange.")
+    if opts.exchange_detach_source and opts.exchange_query_from_target:
+        raise ValueError("--lkp_input_source: pick one host pipeline, --exchange_detach_source (A1) "
+                         "or --exchange_query_from_target (B4), not both.")
     if opts.cross_layer <= 0:
         raise ValueError("--lkp_input_source needs a Photo->Sketch block (--cross_layer > 0).")
     for _other in ('exchange_free_source', 'exchange_self_source', 'exchange_noise_source',
                    'exchange_init_source', 'exchange_no_lkp', 'exchange_no_mapper',
-                   'exchange_detach_lkp_input', 'lkp_mean') + _LKP_VARIANTS + _OTHER_P2S_MECHANISMS:
+                   'exchange_detach_lkp_input', 'lkp_mean',
+                   'exchange_query_from_target_no_detach') + _LKP_VARIANTS + tuple(
+                       m for m in _OTHER_P2S_MECHANISMS if m != 'exchange_query_from_target'):
         if getattr(opts, _other, False):
             raise ValueError(f"--lkp_input_source is not combinable with --{_other}.")
+    if opts.lkp_input_learn and not opts.exchange_detach_source:
+        raise ValueError("--lkp_input_learn is defined for the A1 pipeline only "
+                         "(--exchange_detach_source): under B4 the LKP input is detached.")
+    if opts.lkp_input_source == 'text_sketch':
+        if not _qft:
+            raise ValueError("--lkp_input_source text_sketch requires --exchange_query_from_target "
+                             "(without --exchange_detach_source).")
+        if opts.cross_layer != opts.prompt_depth:
+            raise ValueError("--lkp_input_source text_sketch requires --cross_layer == --prompt_depth "
+                             "(one text prompt per sketch layer, Photo->Sketch block only).")
+        for _other in ('lkp_freeze_projections', 'mapper_single_scale',
+                       'use_text_visual_exchange', 'enable_text_to_visual', 'no_prompt_learning'):
+            if getattr(opts, _other, False):
+                raise ValueError(f"--lkp_input_source text_sketch is not combinable with --{_other}.")
+        if getattr(opts, 'lkp_seed', None) is not None:
+            raise ValueError("--lkp_input_source text_sketch is not combinable with --lkp_seed "
+                             "(the 768-d LKP it re-draws is replaced by the 512-d one).")
+        for _other in ('lkp_query_rank', 'exchange_bottleneck_rank'):
+            if getattr(opts, _other, 0):
+                raise ValueError(f"--lkp_input_source text_sketch is not combinable with --{_other} "
+                                 "(built for 768-d proxies).")
 if opts.reparam_block_photo_grad and opts.prompt_reparam != 'shared':
     raise ValueError("--reparam_block_photo_grad requires --prompt_reparam shared.")
 if opts.prompt_reparam != 'none':

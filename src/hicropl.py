@@ -603,9 +603,21 @@ class VisualVisualPromptLearner(nn.Module):
         # LKP, query, Mapper and the global RNG stream are the same as the A1 run.
         self.lkp_input_source = getattr(cfg, 'lkp_input_source', 'photo') or 'photo'
         self.lkp_input_learn = getattr(cfg, 'lkp_input_learn', False)
+        #   zeros : an all-zero buffer (any constant token c*1 is the same input:
+        #           LayerNorm maps it to its bias).
+        #   text_sketch : text_prompt_sketch.cross_prompts_text (set from
+        #           CustomCLIP via set_lkp_text_source), 512-d; see the build.
+        # Host pipeline: A1 (--exchange_detach_source) or B4
+        # (--exchange_query_from_target; the LKP input is detached there anyway).
         if self.lkp_input_source != 'photo':
-            assert self.exchange_detach_source and not self.disable_exchange, \
-                "--lkp_input_source requires --exchange_detach_source (and no --disable_exchange)"
+            assert (self.exchange_detach_source or self.exchange_query_from_target) \
+                and not self.disable_exchange, \
+                "--lkp_input_source requires --exchange_detach_source or " \
+                "--exchange_query_from_target (and no --disable_exchange)"
+        if self.lkp_input_source == 'text_sketch':
+            assert self.exchange_query_from_target and not self.exchange_detach_source, \
+                "--lkp_input_source text_sketch requires --exchange_query_from_target"
+        self._lkp_text_source_fn = None
         assert not self.lkp_input_learn or self.lkp_input_source == 'param', \
             "--lkp_input_learn requires --lkp_input_source param"
         # Control experiment (paper Table 6, single-scale vs multi-scale):
@@ -1242,7 +1254,7 @@ class VisualVisualPromptLearner(nn.Module):
                 # layers 1.. are still on CPU, hence the .cpu() before stacking.
                 self.register_buffer('photo_init_snapshot', torch.stack(
                     [self.cross_prompts_photo[i].detach().cpu().clone() for i in range(self.cross_layer)]))
-            if build_old_p2s and self.lkp_input_source != 'photo':
+            if build_old_p2s and self.lkp_input_source not in ('photo', 'text_sketch'):
                 # Own generator (never the global stream), so every other module
                 # keeps the exact init of the matching --exchange_detach_source run.
                 self._lkp_in_gen = torch.Generator().manual_seed(int(getattr(cfg, 'seed', 42)) + 2)
@@ -1250,6 +1262,9 @@ class VisualVisualPromptLearner(nn.Module):
                 if self.lkp_input_source == 'noise':
                     self.register_buffer('lkp_input_noise_eval', torch.randn(
                         self._lkp_in_shape, generator=self._lkp_in_gen, dtype=self.dtype))
+                elif self.lkp_input_source == 'zeros':
+                    self.register_buffer('lkp_input_zeros', torch.zeros(
+                        self._lkp_in_shape, dtype=self.dtype))
                 else:  # 'param'
                     z = 0.02 * torch.randn(self._lkp_in_shape, generator=self._lkp_in_gen,
                                            dtype=self.dtype)
@@ -1285,6 +1300,34 @@ class VisualVisualPromptLearner(nn.Module):
                     r = self.exchange_bottleneck_rank
                     self.exchange_bottleneck_down = nn.Linear(p_dim, r, bias=False)
                     self.exchange_bottleneck_up = nn.Linear(r, p_dim, bias=False)
+
+            if build_old_p2s and self.lkp_input_source == 'text_sketch':
+                # --lkp_input_source text_sketch (B4 host): the source is the
+                # sketch-domain TEXT prompt (512-d), so the three modules that
+                # touch the source are rebuilt in text width, the way the
+                # HiCroPL text->visual block (and Mechanism B here) does it:
+                #   LKP    : AttentionPooling(512) per layer, trainable;
+                #   query  : Linear(768 -> 512) of mean(sketch prompt_i);
+                #   Mapper : CrossPromptAttention(768, encoder_hidden_size=512),
+                #            its linear_k/linear_v project 512 -> 768.
+                # The 768-d versions above were already built (and are dropped
+                # here), and these are drawn inside fork_rng from their own
+                # seed, so the global stream -- hence every other module, the
+                # text prompts included -- is identical to the matching photo
+                # (B4) run. Same attribute names, so the forward path, the
+                # optimizer groups and the param report need no new cases.
+                t_dim = clip_model_sketch.ln_final.weight.shape[0]   # text width (512)
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(int(getattr(cfg, 'seed', 42)) + 3)
+                    self.attn_pooling_photo_nets = _get_clones(
+                        AttentionPooling(hidden_size=t_dim, num_attention_heads=8), self.cross_layer)
+                    self.sketch_query_proj = nn.ModuleList(
+                        [nn.Linear(s_dim, t_dim) for _ in range(self.cross_layer)])
+                    self.photo2sketch_net = CrossPromptAttention(
+                        hidden_size=s_dim, encoder_hidden_size=t_dim, num_attention_heads=8)
+                print(f"[CONFIG] --lkp_input_source text_sketch: LKP AttentionPooling({t_dim}), "
+                      f"query Linear({s_dim}->{t_dim}), Mapper k/v {t_dim}->{s_dim}; "
+                      "source = text_prompt_sketch.cross_prompts_text (detached).")
 
             if self.sketch_self_refine_ln:
                 # Run D: LayerNorm applied to the k/v side only, standard init
@@ -1425,6 +1468,14 @@ class VisualVisualPromptLearner(nn.Module):
         z = torch.randn(self.cross_layer, self._noise_dim, generator=self._noise_gen, dtype=self.dtype)
         z = F.layer_norm(z, (self._noise_dim,))
         return z if device is None else z.to(device)
+
+    def set_lkp_text_source(self, fn):
+        """--lkp_input_source text_sketch: fn() returns the per-layer text prompts
+        (CustomCLIP's text_prompt_sketch.cross_prompts_text). Kept as a plain
+        callable, NOT a submodule, so those parameters stay registered only
+        under text_prompt_sketch (no duplicate names, no second optimizer slot)."""
+        assert self.lkp_input_source == 'text_sketch'
+        self._lkp_text_source_fn = fn
 
     def _freeze_gradientless_params(self):
         """Mark every parameter that provably cannot receive gradient as frozen.
@@ -1657,6 +1708,16 @@ class VisualVisualPromptLearner(nn.Module):
                 elif self.lkp_input_source == 'param':
                     pooling_source = list(self.lkp_input_param if self.lkp_input_learn
                                           else self.lkp_input_const)
+                elif self.lkp_input_source == 'zeros':
+                    pooling_source = list(self.lkp_input_zeros)
+                elif self.lkp_input_source == 'text_sketch':
+                    assert self._lkp_text_source_fn is not None, \
+                        "--lkp_input_source text_sketch: set_lkp_text_source() was never called"
+                    pooling_source = list(self._lkp_text_source_fn())
+                    assert len(pooling_source) >= self.cross_layer \
+                        and pooling_source[0].dim() == 2, \
+                        f"text prompts: need >= {self.cross_layer} layers of [n_ctx, dim], got " \
+                        f"{len(pooling_source)} x {tuple(pooling_source[0].shape)}"
                 else:
                     pooling_source = current_photo_prompts
                 # --exchange_query_from_target cuts at the LKP INPUT by default
