@@ -917,6 +917,38 @@ class VisualVisualPromptLearner(nn.Module):
                 "propagator IS the Photo->Sketch mechanism, replacing the old one -- " \
                 "--disable_exchange only gates the OLD mechanism and is meaningless here"
 
+        # --exchange_photo_generated (PGT): the sketch prompt of every layer
+        # i < cross_layer is GENERATED from that layer's photo prompt by one
+        # network shared across layers, plus a small sketch-specific residual:
+        #     P_s,i = Phi(sg(P_p,i)) + Delta_i
+        # There is no free full-width sketch prompt left (cross_prompts_sketch
+        # [0:cross_layer] is frozen and unused), so the sketch branch cannot
+        # compensate for the source the way it can through the Mapper's
+        # linear_q(Z_s) residual. --pgt_source swaps the source for controls
+        # (const: learnable constant trained by the sketch loss; init: photo
+        # prompts as initialised, never trained; perm: photo prompt of layer
+        # cross_layer-1-i). --pgt_residual_rank: r > 0 -> Delta_i = A_i B with
+        # B [r, d] shared across layers (A zero-init); -1 -> full free Delta_i
+        # (zero-init); 0 -> no Delta.
+        self.exchange_photo_generated = getattr(cfg, 'exchange_photo_generated', False)
+        self.pgt_source = getattr(cfg, 'pgt_source', 'photo') or 'photo'
+        self.pgt_residual_rank = getattr(cfg, 'pgt_residual_rank', 4)
+        if self.exchange_photo_generated:
+            assert self.disable_exchange, \
+                "--exchange_photo_generated requires --disable_exchange (it replaces the old " \
+                "Photo->Sketch block)"
+            assert self.cross_layer == self.prompt_depth, \
+                "--exchange_photo_generated requires --cross_layer == --prompt_depth"
+            assert self.pgt_source in ('photo', 'const', 'init', 'perm'), \
+                f"--pgt_source must be photo/const/init/perm, got {self.pgt_source!r}"
+            assert self.pgt_residual_rank >= -1, "--pgt_residual_rank must be >= -1"
+            for other in ('sketch_self_refine', 'sketch_self_refine_ln', 'exchange_linear_projection',
+                          'propagator_sketch_queried'):
+                assert not getattr(self, other, False), \
+                    f"--exchange_photo_generated is not combinable with --{other}"
+            assert getattr(self, 'prompt_reparam', 'none') == 'none', \
+                "--exchange_photo_generated is not combinable with --prompt_reparam"
+
         # Simplest possible baseline for the ablation table's "Linear
         # projection theo từng layer (kiểu MaPLe/CLIP-AT)" row: one
         # nn.Linear(768, 768) per layer, applied directly to the photo
@@ -1287,6 +1319,36 @@ class VisualVisualPromptLearner(nn.Module):
                 self.bottleneck_down = nn.Linear(p_dim, r, bias=False)
                 self.bottleneck_up = nn.Linear(r, p_dim, bias=False)
         ######## NEW propagator end ########
+
+        ######## PGT (--exchange_photo_generated) ########
+        # Built only when the flag is on, so every other run keeps its RNG stream.
+        if self.exchange_photo_generated:
+            L = self.cross_layer
+            pdt = self.cross_prompts_photo[0].dtype
+            self.pgt_net = CrossPromptAttention(
+                hidden_size=s_dim, encoder_hidden_size=p_dim, num_attention_heads=8)
+            if self.pgt_source == 'const':
+                pgt_const = torch.empty(L, n_ctx, p_dim, dtype=pdt)
+                nn.init.normal_(pgt_const, std=0.02)
+                self.pgt_const = nn.Parameter(pgt_const)
+            elif self.pgt_source == 'init':
+                # Layer 0 sits on CLIP's device (k-means centroids), the rest on
+                # CPU at this point -- hence .cpu() before stacking.
+                self.register_buffer('pgt_init_src', torch.stack(
+                    [self.cross_prompts_photo[i].detach().cpu().clone() for i in range(L)]))
+            r = self.pgt_residual_rank
+            if r == -1:
+                self.pgt_delta = nn.Parameter(torch.zeros(L, n_ctx, s_dim, dtype=pdt))
+            elif r > 0:
+                self.pgt_delta_a = nn.Parameter(torch.zeros(L, n_ctx, r, dtype=pdt))
+                pgt_delta_b = torch.empty(r, s_dim, dtype=pdt)
+                nn.init.normal_(pgt_delta_b, std=0.02)
+                self.pgt_delta_b = nn.Parameter(pgt_delta_b)
+            # The free sketch prompts of these layers are replaced in forward()
+            # and would receive no gradient -- keep them out of the optimizer.
+            for i in range(L):
+                self.cross_prompts_sketch[i].requires_grad_(False)
+        ######## PGT end ########
 
         ######## Linear-projection baseline (--exchange_linear_projection) ########
         if self.exchange_linear_projection and self.cross_layer > 0:
@@ -1709,6 +1771,26 @@ class VisualVisualPromptLearner(nn.Module):
             for i in range(self.cross_layer, self.prompt_depth):
                 current_photo_prompts[i] = updated_photo_prompts[i - self.cross_layer]
         ######## Sketch -> Photo end ########
+
+        ######## PGT: sketch prompts generated from photo prompts ########
+        if self.exchange_photo_generated:
+            L = self.cross_layer
+            for i in range(L):
+                if self.pgt_source == 'photo':
+                    src = current_photo_prompts[i].detach()
+                elif self.pgt_source == 'perm':
+                    src = current_photo_prompts[L - 1 - i].detach()
+                elif self.pgt_source == 'init':
+                    src = self.pgt_init_src[i]
+                else:  # const
+                    src = self.pgt_const[i]
+                out = self.pgt_net(src, src, src)
+                if self.pgt_residual_rank == -1:
+                    out = out + self.pgt_delta[i]
+                elif self.pgt_residual_rank > 0:
+                    out = out + self.pgt_delta_a[i] @ self.pgt_delta_b
+                current_sketch_prompts[i] = out
+        ######## PGT end ########
 
         cross_prompts_photo_deeper = [current_photo_prompts[i] for i in range(1, len(current_photo_prompts))]
         cross_prompts_sketch_deeper = [current_sketch_prompts[i] for i in range(1, len(current_sketch_prompts))]
