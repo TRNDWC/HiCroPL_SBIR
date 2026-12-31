@@ -126,6 +126,8 @@ def _classify_group(name):
         return ('exchange', 'linear_projection')
     if 'visual_visual_learner.pgt_' in name:
         return ('exchange', 'pgt')
+    if 'visual_visual_learner.lkp_input_' in name:
+        return ('exchange', 'other')
 
     if 'cross_prompts_text' in name or name.endswith('.ctx'):
         modality = 'text'
@@ -251,6 +253,8 @@ def _is_idle(name, cfg, group):
 
     if 'visual_visual_learner.pgt_' in name:
         return None  # --exchange_photo_generated: built only when on, always called
+    if 'visual_visual_learner.lkp_input_' in name:
+        return None  # --lkp_input_source param --lkp_input_learn: built only then, always called
 
     if 'mapper_b_' in name or 'attn_pooling_text_b_' in name or 'text_proxy_b_' in name:
         # Mechanism B (--enable_text_to_visual) params. Requires --disable_exchange

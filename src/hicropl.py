@@ -592,6 +592,22 @@ class VisualVisualPromptLearner(nn.Module):
         assert not (self.lkp_mean and (self.exchange_free_source or self.exchange_self_source
                                        or self.exchange_noise_source or self.exchange_init_source)), \
             "--lkp_mean is not combinable with the source-replacing flags"
+        # --lkp_input_source: keep the --exchange_detach_source pipeline
+        #   photo prompts -> LKP (frozen) -> proxy -> sg -> Mapper -> sketch prompts
+        # and replace ONLY the LKP input (the photo prompts) by
+        #   noise : N(0,1), fresh per step in train, one fixed buffer in eval;
+        #   param : N(0, 0.02) tensor attached to no encoder. A constant buffer by
+        #           default (the sg after the LKP would leave it gradientless);
+        #           --lkp_input_learn makes it a Parameter and drops that sg, so
+        #           the sketch loss trains it through the frozen LKP.
+        # LKP, query, Mapper and the global RNG stream are the same as the A1 run.
+        self.lkp_input_source = getattr(cfg, 'lkp_input_source', 'photo') or 'photo'
+        self.lkp_input_learn = getattr(cfg, 'lkp_input_learn', False)
+        if self.lkp_input_source != 'photo':
+            assert self.exchange_detach_source and not self.disable_exchange, \
+                "--lkp_input_source requires --exchange_detach_source (and no --disable_exchange)"
+        assert not self.lkp_input_learn or self.lkp_input_source == 'param', \
+            "--lkp_input_learn requires --lkp_input_source param"
         # Control experiment (paper Table 6, single-scale vs multi-scale):
         # restricts photo2sketch_net's key/value at layer i to only that
         # layer's own proxy p~^i instead of the full concatenated proxy set.
@@ -1226,6 +1242,21 @@ class VisualVisualPromptLearner(nn.Module):
                 # layers 1.. are still on CPU, hence the .cpu() before stacking.
                 self.register_buffer('photo_init_snapshot', torch.stack(
                     [self.cross_prompts_photo[i].detach().cpu().clone() for i in range(self.cross_layer)]))
+            if build_old_p2s and self.lkp_input_source != 'photo':
+                # Own generator (never the global stream), so every other module
+                # keeps the exact init of the matching --exchange_detach_source run.
+                self._lkp_in_gen = torch.Generator().manual_seed(int(getattr(cfg, 'seed', 42)) + 2)
+                self._lkp_in_shape = (self.cross_layer,) + tuple(self.cross_prompts_photo[0].shape)
+                if self.lkp_input_source == 'noise':
+                    self.register_buffer('lkp_input_noise_eval', torch.randn(
+                        self._lkp_in_shape, generator=self._lkp_in_gen, dtype=self.dtype))
+                else:  # 'param'
+                    z = 0.02 * torch.randn(self._lkp_in_shape, generator=self._lkp_in_gen,
+                                           dtype=self.dtype)
+                    if self.lkp_input_learn:
+                        self.lkp_input_param = nn.Parameter(z)
+                    else:
+                        self.register_buffer('lkp_input_const', z)
 
             # Built LAST inside this block and only when a flag needing it is
             # on, so a run without either keeps every parameter bit-identical
@@ -1616,6 +1647,16 @@ class VisualVisualPromptLearner(nn.Module):
                 elif self.exchange_init_source:
                     # Frozen snapshot of the photo prompts at init (buffer).
                     pooling_source = list(self.photo_init_snapshot)
+                elif self.lkp_input_source == 'noise':
+                    if self.training:
+                        z = torch.randn(self._lkp_in_shape, generator=self._lkp_in_gen,
+                                        dtype=self.dtype).to(self.cross_prompts_photo[0].device)
+                    else:
+                        z = self.lkp_input_noise_eval
+                    pooling_source = list(z)
+                elif self.lkp_input_source == 'param':
+                    pooling_source = list(self.lkp_input_param if self.lkp_input_learn
+                                          else self.lkp_input_const)
                 else:
                     pooling_source = current_photo_prompts
                 # --exchange_query_from_target cuts at the LKP INPUT by default
@@ -1665,9 +1706,12 @@ class VisualVisualPromptLearner(nn.Module):
                     proxy_photo_tokens.append(photo_proxy_token)
                 proxy_photo_prompts = torch.cat(proxy_photo_tokens, dim=0)
                 proxy_photo_flat = proxy_photo_prompts.view(-1, proxy_photo_prompts.shape[-1])
-                if self.exchange_detach_source or self.exchange_self_source or self.exchange_init_source:
+                if (self.exchange_detach_source and not self.lkp_input_learn) \
+                        or self.exchange_self_source or self.exchange_init_source:
                     # Branch A (or self_source / init_source control): same
                     # numeric value, gradient cut before the Mapper.
+                    # --lkp_input_learn skips the cut: the LKP stays frozen (see
+                    # _freeze_gradientless_params), only lkp_input_param trains.
                     proxy_photo_flat = proxy_photo_flat.detach()
                 if self.exchange_bottleneck_rank > 0:
                     # R -> W_down -> W_up -> R_hat, replacing R as the Mapper's
