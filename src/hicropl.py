@@ -609,13 +609,16 @@ class VisualVisualPromptLearner(nn.Module):
         #           CustomCLIP via set_lkp_text_source), 512-d; see the build.
         # Host pipeline: A1 (--exchange_detach_source) or B4
         # (--exchange_query_from_target; the LKP input is detached there anyway).
+        # exchange_query_from_target is read from cfg: self.exchange_query_from_target
+        # is only assigned further down in __init__.
+        _qft_cfg = getattr(cfg, 'exchange_query_from_target', False)
         if self.lkp_input_source != 'photo':
-            assert (self.exchange_detach_source or self.exchange_query_from_target) \
+            assert (self.exchange_detach_source or _qft_cfg) \
                 and not self.disable_exchange, \
                 "--lkp_input_source requires --exchange_detach_source or " \
                 "--exchange_query_from_target (and no --disable_exchange)"
         if self.lkp_input_source == 'text_sketch':
-            assert self.exchange_query_from_target and not self.exchange_detach_source, \
+            assert _qft_cfg and not self.exchange_detach_source, \
                 "--lkp_input_source text_sketch requires --exchange_query_from_target"
         self._lkp_text_source_fn = None
         assert not self.lkp_input_learn or self.lkp_input_source == 'param', \
