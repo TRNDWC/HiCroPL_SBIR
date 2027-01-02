@@ -13,3 +13,14 @@ figures/
 query/
 qualitative_qd/**/*.png
 qualitative_qd/**/*.pdf
+
+# tài liệu, dữ liệu phân tích và file tạm cục bộ
+docs/
+*.ipynb
+*.ckpt
+*.pt
+qualitative_qd/
+scratch_rebuttal/
+__pycache__/
+.DS_Store
+epoch=01-val_map_200=0.7897.zip
