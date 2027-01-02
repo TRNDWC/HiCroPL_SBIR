@@ -47,7 +47,7 @@ def freeze_all_but_bn(model):
 
 
 _MAPPER_NAMES = ('photo2sketch_net', 'sketch2photo_net', 'text2visual_net', 'visual2text_net',
-                 'mapper_b_photo', 'mapper_b_sketch')
+                 'mapper_b_photo', 'mapper_b_sketch', 'text2photo_net')
 
 
 def _classify_group(name):
@@ -196,7 +196,8 @@ def _expected_aug_ln(model):
     the visual term must not be added.
     """
     total = 0
-    if _needs_vanilla_visual(model):
+    if _needs_vanilla_visual(model) and not getattr(model.cfg, 'aug_frozen_target', False):
+        # --aug_frozen_target keeps the visual tower fully frozen: 0 expected.
         total += len(_aug_visual_domains(model.cfg)) * (_AUG_LN_VISUAL_EXPECTED // 2)
     if _needs_vanilla_text(model):
         total += _AUG_LN_TEXT_EXPECTED
@@ -872,6 +873,10 @@ class CustomCLIP(nn.Module):
                 cfg_sketch, classnames, self.clip, descriptions=desc_sketch, desc_pos=desc_pos,
                 text_variant=self.text_variant)
 
+            if getattr(cfg, 'exchange_text_to_photo', False):
+                # TEXT2VIS: the photo-side block reads the photo-domain text prompts.
+                self.visual_visual_learner.set_photo_text_source(
+                    lambda: self.text_prompt_photo.cross_prompts_text)
             if getattr(cfg, 'lkp_input_source', 'photo') == 'text_sketch':
                 # --lkp_input_source text_sketch: the Photo->Sketch LKP reads the
                 # sketch-domain text prompts (detached inside the learner). A
@@ -1094,7 +1099,11 @@ class CustomCLIP(nn.Module):
             # of every experiment. Each tower is opened only when something
             # actually runs through it, which keeps declared == effective.
             freeze_model(self.clip_aug)
-            if need_vanilla_visual:
+            # --aug_frozen_target (FROZEN): the visual tower stays fully frozen --
+            # pre-trained LayerNorm (both domain copies are deepcopies of it), no
+            # parameter reopened, forward under no_grad (see forward()).
+            self.aug_frozen_target = getattr(cfg, 'aug_frozen_target', False)
+            if need_vanilla_visual and not self.aug_frozen_target:
                 doms = _aug_visual_domains(cfg)
                 domain_children = {id(getattr(m, d)) for m in self.clip_aug.visual.modules()
                                    if isinstance(m, DomainLayerNorm) for d in ('photo', 'sketch')}
@@ -1437,12 +1446,15 @@ class CustomCLIP(nn.Module):
         # Each side not taken from the main encoder above comes from clip_aug.
         if (not self.disable_aug_branch and photo_aug_tensor is not None
                 and self.clip_aug is not None):
+            # --aug_frozen_target: no graph at all through clip_aug (fixed target).
+            # Otherwise grad mode is left as it is, exactly as before.
+            frozen_t = getattr(self, 'aug_frozen_target', False)
             if photo_aug_feat is None and want_photo_aug:
-                with active_domain('photo'):
+                with active_domain('photo'), torch.set_grad_enabled(torch.is_grad_enabled() and not frozen_t):
                     f_p = self.clip_aug.encode_image(photo_aug_tensor.type(self.dtype))
                 photo_aug_feat = f_p / f_p.norm(dim=-1, keepdim=True)
             if sketch_aug_feat is None and want_sketch_aug:
-                with active_domain('sketch'):
+                with active_domain('sketch'), torch.set_grad_enabled(torch.is_grad_enabled() and not frozen_t):
                     f_s = self.clip_aug.encode_image(sk_aug_tensor.type(self.dtype))
                 sketch_aug_feat = f_s / f_s.norm(dim=-1, keepdim=True)
 
@@ -1492,6 +1504,15 @@ class CustomCLIP(nn.Module):
                 a_s = self.clip_anchor.encode_image(sk_tensor.type(self.dtype))
             outputs = outputs + (a_p / a_p.norm(dim=-1, keepdim=True),
                                  a_s / a_s.norm(dim=-1, keepdim=True))
+        if getattr(self.cfg, 'aug_as_data', False) and photo_aug_feat is not None \
+                and sketch_aug_feat is not None:
+            # --aug_as_data (AUGONLY): CE logits of the augmented views, same text
+            # prototypes and logit scale as the clean views. Positions 12-13 hold
+            # the anchors (None here: --anchor_reg is rejected with this flag).
+            if len(outputs) == 12:
+                outputs = outputs + (None, None)
+            outputs = outputs + (logit_scale * photo_aug_feat @ text_feat_photo.t(),
+                                 logit_scale * sketch_aug_feat @ text_feat_sketch.t())
         return outputs
 
 
@@ -1531,6 +1552,10 @@ class HiCroPL_SBIR(pl.LightningModule):
         # and their total on one clock.
         self._loss_parts_sum = {}
         self._loss_parts_n = 0
+        # AUG_SPLIT accumulator (logging only): per-domain softmax mass of the
+        # aug NT-Xent, summed on-device over the epoch's steps.
+        self._aug_split_sum = {}
+        self._aug_split_n = 0
         # ||d(loss_aug)/d(photo_feat)||, sampled at the first and last step of
         # the epoch. None = the aug term is not a tensor this run (branch off).
         self._aug_grad_first = None
@@ -1741,6 +1766,7 @@ class HiCroPL_SBIR(pl.LightningModule):
             # Summed on-device; .item() happens once per epoch, not per step.
             self._loss_parts_sum[k] = self._loss_parts_sum.get(k, 0.0) + t
         self._loss_parts_n += 1
+        self._accumulate_aug_split(features)
 
         # Life-or-death check for any run whose aug term is degenerate: does
         # loss_aug still reach photo_feat at all? A saturated positive term with
@@ -1809,6 +1835,57 @@ class HiCroPL_SBIR(pl.LightningModule):
         else:
             self._aug_grad_last = value
 
+    def _accumulate_aug_split(self, features):
+        """AUG_SPLIT (logging only, no gradient): p_pos / p_same_neg /
+        p_diff_neg / n_same_neg of the aug NT-Xent softmax, per domain.
+
+        Only defined for --aug_loss_fn infonce (the other variants have no
+        softmax). Uses the same labels and the same --aug_mask_same_class
+        switch as loss_fn_hicropl, so the split describes the loss that is
+        actually backpropagated.
+        """
+        from src.losses_hicropl import aug_softmax_split
+        if getattr(self.args, 'aug_loss_fn', 'infonce') != 'infonce' or \
+                getattr(self.args, 'aug_as_data', False):
+            return
+        photo_feat, sketch_feat, label = features[0], features[2], features[5]
+        photo_aug_feat, sketch_aug_feat = features[8], features[9]
+        temperature = getattr(self.args, 'temperature', 0.07)
+        mask = getattr(self.args, 'aug_mask_same_class', False)
+        got = False
+        for dom, f, fa in (('photo', photo_feat, photo_aug_feat),
+                           ('sketch', sketch_feat, sketch_aug_feat)):
+            if fa is None:
+                continue
+            got = True
+            for k, v in aug_softmax_split(f, fa, temperature, label, mask).items():
+                key = f'aug_{k}_{dom}'
+                self._aug_split_sum[key] = self._aug_split_sum.get(key, 0.0) + v
+        if got:
+            self._aug_split_n += 1
+
+    def _print_aug_split(self):
+        """Epoch means of the AUG_SPLIT accumulator, printed and logged."""
+        if not self._aug_split_n:
+            return
+        n = self._aug_split_n
+        vals = {k: (v / n).item() for k, v in self._aug_split_sum.items()}
+        for dom in ('photo', 'sketch'):
+            if f'aug_p_pos_{dom}' not in vals:
+                continue
+            # Under --aug_pull_same_class the same-class rows are positives, so
+            # p_same_neg is then the softmax mass on those pulled rows.
+            self.print("AUG_SPLIT | ep={} | {} | pull={} | p_pos={:.4f} | p_same_neg={:.4f} "
+                       "| p_diff_neg={:.4f} | n_same_neg={:.3f} | steps={}".format(
+                           self.current_epoch, dom,
+                           int(getattr(self.args, 'aug_pull_same_class', False)),
+                           vals[f'aug_p_pos_{dom}'],
+                           vals[f'aug_p_same_neg_{dom}'], vals[f'aug_p_diff_neg_{dom}'],
+                           vals[f'aug_n_same_neg_{dom}'], n))
+        for k, v in vals.items():
+            self.log(k, torch.tensor(float(v), device=self.device),
+                     on_step=False, on_epoch=True, logger=True)
+
     def on_train_epoch_end(self):
         """Print the loss breakdown for THIS epoch, from this module's own sums.
 
@@ -1836,6 +1913,7 @@ class HiCroPL_SBIR(pl.LightningModule):
                        vals.get('loss_text', 0.0), total,
                        fmt(self._aug_grad_last), fmt(self._aug_grad_first), share, n))
         self._print_text_fp()
+        self._print_aug_split()
         # Same four values as scalars, plus the probe.
         self.log('loss_total', torch.tensor(float(total), device=self.device),
                  on_step=False, on_epoch=True, logger=True)

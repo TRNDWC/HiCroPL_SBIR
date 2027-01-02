@@ -3,7 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce', class_labels=None):
+def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce', class_labels=None,
+                  pull_same_class=False):
     """The agreement term between a clean view and its augmented view.
 
     Both inputs arrive ALREADY L2-normalized from CustomCLIP.forward, so every
@@ -19,6 +20,8 @@ def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce', class_labels=None
     --lambda_aug means a very different effective weight.
     """
     if kind == 'infonce':
+        if pull_same_class:
+            return supcon_in_domain(f_clean, f_aug, temperature, class_labels)
         return cross_loss(f_clean, f_aug, temperature, class_labels=class_labels)
     if kind == 'cosine_uniform':
         # Positive side identical to 'cosine'; the ONLY addition is a negative
@@ -55,6 +58,70 @@ def uniformity_loss(f, t=UNIFORM_T):
     iu = torch.triu_indices(f.shape[0], f.shape[0], offset=1, device=f.device)
     return torch.logsumexp(-t * sq[iu[0], iu[1]], dim=0) - torch.log(
         torch.tensor(float(iu.shape[1]), device=f.device, dtype=f.dtype))
+
+
+def supcon_in_domain(f_clean, f_aug, temperature, class_labels):
+    """--aug_pull_same_class: in-domain InfoNCE whose positives are the paired
+    view AND every other same-class row of [f_clean; f_aug].
+
+    l_i = -1/|P(i)| * sum_{p in P(i)} log( e(i,p) / sum_{k != i} e(i,k) ),
+    e(i,j) = exp(z_i . z_j / temperature), P(i) = {j != i : y_j = y_i}. The
+    denominator is the same one cross_loss uses (every row but i), so with one
+    image per class P(i) = {i+-B} and the value equals cross_loss. P(i) always
+    holds the paired view, so |P(i)| >= 1.
+    """
+    b = f_clean.shape[0]
+    z = torch.cat((F.normalize(f_clean, dim=1), F.normalize(f_aug, dim=1)), dim=0)
+    n = 2 * b
+    eye = torch.eye(n, dtype=torch.bool, device=z.device)
+    cls = class_labels.to(z.device).reshape(-1)
+    cls = torch.cat([cls, cls], dim=0)
+    pos = (cls.unsqueeze(0) == cls.unsqueeze(1)) & ~eye
+    logits = (z @ z.t() / temperature).masked_fill(eye, float('-inf'))
+    log_prob = logits - torch.logsumexp(logits, dim=1, keepdim=True)
+    # torch.where (not multiply) so the -inf on the diagonal never meets a 0.
+    pos_sum = torch.where(pos, log_prob, torch.zeros_like(log_prob)).sum(dim=1)
+    return (-pos_sum / pos.sum(dim=1)).mean()
+
+
+@torch.no_grad()
+def aug_softmax_split(f_clean, f_aug, temperature, class_labels, mask_same_class=False):
+    """LOGGING ONLY: where the softmax of the aug NT-Xent puts its mass.
+
+    Rebuilds exactly the row softmax cross_loss takes its cross-entropy over
+    (2B rows of [f_clean; f_aug], self excluded, same-class non-positives set to
+    -inf iff mask_same_class) and splits each row into:
+      p_pos      -- the paired view (i+-B); mean over rows, exp(-loss) per row
+      p_same_neg -- every other row of the same class (0 when masked)
+      p_diff_neg -- every row of another class
+    n_same_neg is how many same-class negatives a row HAS in the batch,
+    counted whether or not they are masked. Runs under no_grad on its own
+    matmul, so the loss and its graph are untouched.
+    """
+    b = f_clean.shape[0]
+    z = torch.cat((F.normalize(f_clean.detach(), dim=1),
+                   F.normalize(f_aug.detach(), dim=1)), dim=0)
+    n = 2 * b
+    idx = torch.arange(n, device=z.device)
+    pos = (idx + b) % n
+    cls = class_labels.to(z.device).reshape(-1)
+    cls = torch.cat([cls, cls], dim=0)
+    eye = torch.eye(n, dtype=torch.bool, device=z.device)
+    is_pos = torch.zeros(n, n, dtype=torch.bool, device=z.device)
+    is_pos[idx, pos] = True
+    same = cls.unsqueeze(0) == cls.unsqueeze(1)
+    same_neg = same & ~eye & ~is_pos
+    diff_neg = ~same
+    logits = (z @ z.t()).masked_fill(eye, float('-inf'))
+    if mask_same_class:
+        logits = logits.masked_fill(same_neg, float('-inf'))
+    p = torch.softmax(logits / temperature, dim=1)
+    return {
+        'p_pos': p[idx, pos].mean(),
+        'p_same_neg': (p * same_neg).sum(dim=1).mean(),
+        'p_diff_neg': (p * diff_neg).sum(dim=1).mean(),
+        'n_same_neg': same_neg.sum(dim=1).float().mean(),
+    }
 
 
 def cross_loss(feature_1, feature_2, temperature, class_labels=None):
@@ -176,6 +243,23 @@ def loss_fn_hicropl(args, features, return_components=False):
     loss_ce_sketch = F.cross_entropy(logits_sketch, label)
     loss_ce = lambda_ce * (loss_ce_photo + loss_ce_sketch)
 
+    # --- AUGONLY (--aug_as_data): the augmented views are extra DATA for the same
+    # base loss, no loss_aug. L = 0.5 * base(clean) + 0.5 * base(augmented), each
+    # base = L_cross + CE with the usual lambdas. The aug logits come from the
+    # model as features[14:16] (same text prototypes and logit scale).
+    aug_as_data = getattr(args, 'aug_as_data', False)
+    if aug_as_data:
+        assert not use_triplet_l1, "--aug_as_data is defined for the category loss only"
+        assert photo_aug_feat is not None and sketch_aug_feat is not None and len(features) >= 16, \
+            "--aug_as_data: the model must return both augmented views and their logits"
+        logits_photo_aug, logits_sketch_aug = features[14:16]
+        loss_cross_modal_aug = lambda_cross_modal * align_fn(
+            sketch_aug_feat, photo_aug_feat, temperature, class_labels=align_labels)
+        loss_ce_aug = lambda_ce * (F.cross_entropy(logits_photo_aug, label)
+                                   + F.cross_entropy(logits_sketch_aug, label))
+        loss_cross_modal = 0.5 * (loss_cross_modal + loss_cross_modal_aug)
+        loss_ce = 0.5 * (loss_ce + loss_ce_aug)
+
     # --- L5: augmentation branch, InfoNCE(view goc, view augmented) ---
     # photo_feat / sketch_feat come from the trainable prompted branch.
     # *_aug_feat come from clip_aug by default -- or, under --aug_shared_encoder
@@ -204,14 +288,15 @@ def loss_fn_hicropl(args, features, return_components=False):
     loss_aug = 0.0
     aug_terms = []
     # A clean view and its augmented view share the class of the pair.
-    aug_labels = label if getattr(args, 'aug_mask_same_class', False) else None
-    if photo_aug_feat is not None:
+    aug_pull = getattr(args, 'aug_pull_same_class', False)
+    aug_labels = label if (getattr(args, 'aug_mask_same_class', False) or aug_pull) else None
+    if photo_aug_feat is not None and not aug_as_data:
         aug_terms.append(aug_pair_loss(photo_feat, photo_aug_feat, temperature, aug_loss_fn,
-                                       class_labels=aug_labels))
-    if sketch_aug_feat is not None:
+                                       class_labels=aug_labels, pull_same_class=aug_pull))
+    if sketch_aug_feat is not None and not aug_as_data:
         aug_terms.append(aug_pair_loss(sketch_feat, sketch_aug_feat, temperature, aug_loss_fn,
-                                       class_labels=aug_labels))
-    if aug_terms:
+                                       class_labels=aug_labels, pull_same_class=aug_pull))
+    if aug_terms and not aug_as_data:
         loss_aug = lambda_aug * sum(aug_terms)
 
     # --- L6: L_ce sequence <-> auxiliary description sequence, InfoNCE ---

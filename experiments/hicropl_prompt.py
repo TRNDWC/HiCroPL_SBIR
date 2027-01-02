@@ -307,8 +307,17 @@ if __name__ == '__main__':
         callbacks.append(GradLogCallback(gradlog_csv))
         print(f"[CONFIG] HICROPL_GRADLOG_CSV set: logging grad/param norms to {gradlog_csv}")
 
+    # --smoke_steps N (> 0): 1 epoch of N batches + 2 validation batches per loader.
+    # 0 (default) passes no extra argument, so a normal run is unchanged.
+    smoke = {}
+    if opts.smoke_steps > 0:
+        smoke = dict(limit_train_batches=opts.smoke_steps, limit_val_batches=2,
+                     num_sanity_val_steps=0)
+        opts.epochs = 1
+        print(f"[CONFIG] --smoke_steps {opts.smoke_steps}: 1 epoch x {opts.smoke_steps} batches, "
+              f"2 val batches per loader -- numbers are NOT results.")
     trainer = Trainer(accelerator="gpu" if torch.cuda.is_available() else "cpu", devices=1,
-        min_epochs=1, max_epochs=opts.epochs,
+        min_epochs=1, max_epochs=opts.epochs, **smoke,
         benchmark=False,  # Set False for reproducibility (True causes CUDNN non-determinism)
         deterministic=True,
         logger=logger,

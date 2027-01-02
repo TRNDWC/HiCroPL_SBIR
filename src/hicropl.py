@@ -1009,6 +1009,15 @@ class VisualVisualPromptLearner(nn.Module):
         # coupling (a design choice, not a bug; flag it if a read-only
         # variant is wanted instead).
         self.exchange_linear_projection = getattr(cfg, 'exchange_linear_projection', False)
+        # LIN1 / LINALL: which coupling layers get a Linear, and sg on P_photo.
+        # Defaults ('all', False) are the original behaviour.
+        self.linear_projection_layers = getattr(cfg, 'linear_projection_layers', 'all') or 'all'
+        self.linear_projection_detach = getattr(cfg, 'linear_projection_detach', False)
+        # BIDIR: a Sketch->Photo block over the SAME layers as Photo->Sketch.
+        self.exchange_bidir_same_layers = getattr(cfg, 'exchange_bidir_same_layers', False)
+        # TEXT2VIS: photo <- photo text prompts, mirror of --lkp_input_source text_sketch.
+        self.exchange_text_to_photo = getattr(cfg, 'exchange_text_to_photo', False)
+        self._photo_text_source_fn = None
         if self.exchange_linear_projection:
             for other in ('exchange_detach_source', 'exchange_detach_lkp_input', 'exchange_free_source',
                           'exchange_self_source', 'exchange_no_mapper', 'exchange_no_lkp',
@@ -1331,6 +1340,21 @@ class VisualVisualPromptLearner(nn.Module):
                 print(f"[CONFIG] --lkp_input_source text_sketch: LKP AttentionPooling({t_dim}), "
                       f"query Linear({s_dim}->{t_dim}), Mapper k/v {t_dim}->{s_dim}; "
                       "source = text_prompt_sketch.cross_prompts_text (detached).")
+                if self.exchange_text_to_photo:
+                    # TEXT2VIS: the mirror block photo <- photo text, own weights,
+                    # its own forked stream so the sketch-side modules above keep
+                    # the init of the TEXT2SK run.
+                    with torch.random.fork_rng(devices=[]):
+                        torch.manual_seed(int(getattr(cfg, 'seed', 42)) + 4)
+                        self.attn_pooling_textp_nets = _get_clones(
+                            AttentionPooling(hidden_size=t_dim, num_attention_heads=8), self.prompt_depth)
+                        self.photo_query_proj_text = nn.ModuleList(
+                            [nn.Linear(p_dim, t_dim) for _ in range(self.prompt_depth)])
+                        self.text2photo_net = CrossPromptAttention(
+                            hidden_size=p_dim, encoder_hidden_size=t_dim, num_attention_heads=8)
+                    print(f"[CONFIG] --exchange_text_to_photo: photo <- text_prompt_photo, LKP "
+                          f"AttentionPooling({t_dim}) x {self.prompt_depth}, query Linear({p_dim}->{t_dim}), "
+                          f"Mapper k/v {t_dim}->{p_dim}.")
 
             if self.sketch_self_refine_ln:
                 # Run D: LayerNorm applied to the k/v side only, standard init
@@ -1346,7 +1370,11 @@ class VisualVisualPromptLearner(nn.Module):
                 lkp_refine_photo = TokenSelfRefine(hidden_size=p_dim, num_attention_heads=8)
                 self.lkp_refine_photo_nets = _get_clones(lkp_refine_photo, self.cross_layer)
 
-        n_deep = self.prompt_depth - self.cross_layer
+        # First layer of the Sketch->Photo block: cross_layer normally; 0 under
+        # --exchange_bidir_same_layers (both directions over every layer). With the
+        # flag off this is exactly the old n_deep, so every other run is unchanged.
+        s2p_lo = 0 if self.exchange_bidir_same_layers else self.cross_layer
+        n_deep = self.prompt_depth - s2p_lo
         if n_deep > 0:
             sketch2photo_net = CrossPromptAttention(hidden_size=p_dim, encoder_hidden_size=s_dim, num_attention_heads=8)
 
@@ -1359,7 +1387,7 @@ class VisualVisualPromptLearner(nn.Module):
             # stays identical whether or not the flag is on.
             sketch_proxy_token = _make_proxy_tokens(
                 self.proxy_init, self.n_proxy, s_dim, dtype,
-                [self.cross_prompts_sketch[i] for i in range(self.cross_layer, self.prompt_depth)],
+                [self.cross_prompts_sketch[i] for i in range(s2p_lo, self.prompt_depth)],
             )
 
             if build_exchange:
@@ -1448,8 +1476,11 @@ class VisualVisualPromptLearner(nn.Module):
 
         ######## Linear-projection baseline (--exchange_linear_projection) ########
         if self.exchange_linear_projection and self.cross_layer > 0:
+            # 'first' (LIN1): one Linear for layer 0 only; later layers keep their
+            # own sketch prompt. 'all' (default): one per coupling layer.
+            n_lin = 1 if self.linear_projection_layers == 'first' else self.cross_layer
             self.linear_proj = nn.ModuleList(
-                [nn.Linear(p_dim, s_dim) for _ in range(self.cross_layer)])
+                [nn.Linear(p_dim, s_dim) for _ in range(n_lin)])
         ######## Linear-projection baseline end ########
 
         # --prompt_reparam separate: the photo branch gets its OWN block, built
@@ -1471,6 +1502,10 @@ class VisualVisualPromptLearner(nn.Module):
         z = torch.randn(self.cross_layer, self._noise_dim, generator=self._noise_gen, dtype=self.dtype)
         z = F.layer_norm(z, (self._noise_dim,))
         return z if device is None else z.to(device)
+
+    def set_photo_text_source(self, fn):
+        """--exchange_text_to_photo: callable returning text_prompt_photo.cross_prompts_text."""
+        self._photo_text_source_fn = fn
 
     def set_lkp_text_source(self, fn):
         """--lkp_input_source text_sketch: fn() returns the per-layer text prompts
@@ -1540,7 +1575,7 @@ class VisualVisualPromptLearner(nn.Module):
             # flows THROUGH it into sketch_query_proj and the sketch prompt), only
             # its own weights stop training.
             dead.append(self.attn_pooling_photo_nets)
-        n_deep = self.prompt_depth - self.cross_layer
+        n_deep = self.prompt_depth - (0 if self.exchange_bidir_same_layers else self.cross_layer)
         if (not self.disable_exchange) and n_deep > 0 and self.exchange_detach_source:
             # Same reasoning as the photo side: the sketch proxy is detached
             # before sketch2photo_net, so attn_pooling_sketch_nets and its
@@ -1563,6 +1598,14 @@ class VisualVisualPromptLearner(nn.Module):
             # gradient -- unlike the full mechanism, where cross_prompts_sketch
             # is the Mapper's query. Those entries are therefore dead weight.
             for i in range(self.cross_layer):
+                self.cross_prompts_sketch[i].requires_grad_(False)
+
+        if self.exchange_linear_projection and self.linear_projection_detach and self.cross_layer > 0:
+            # LIN1 / LINALL: the sketch prompt of every layer that has a Linear is
+            # REPLACED by Linear(sg(P_photo)), so it never reaches the encoder.
+            # Freezing it changes no number (it gets no gradient either way), it
+            # only keeps declared == effective in the param log.
+            for i in range(len(self.linear_proj)):
                 self.cross_prompts_sketch[i].requires_grad_(False)
 
         for module in dead:
@@ -1621,8 +1664,12 @@ class VisualVisualPromptLearner(nn.Module):
             # per-token (nn.Linear broadcasts over n_ctx), REPLACES the
             # sketch prompt directly. No LKP, no attention, no query,
             # undetached (gradient flows both ways).
-            for i in range(self.cross_layer):
-                current_sketch_prompts[i] = self.linear_proj[i](current_photo_prompts[i])
+            # LIN1 builds a single Linear (layer 0); LINALL / default one per layer.
+            for i in range(len(self.linear_proj)):
+                src_i = current_photo_prompts[i]
+                if self.linear_projection_detach:
+                    src_i = src_i.detach()
+                current_sketch_prompts[i] = self.linear_proj[i](src_i)
         elif not self.disable_exchange and self.cross_layer > 0:
             if self.exchange_sketch_driven:
                 # (a) sketch-queried extraction: q_l = W_q^l . mean(Z_l), and
@@ -1867,8 +1914,32 @@ class VisualVisualPromptLearner(nn.Module):
                         current_photo_prompts[i] = self.photo2sketch_net(ph, ph.detach(), ph.detach())
         ######## Photo -> Sketch end ########
 
+        ######## TEXT2VIS photo side (--exchange_text_to_photo) ########
+        if self.exchange_text_to_photo:
+            assert self._photo_text_source_fn is not None, \
+                "--exchange_text_to_photo: set_photo_text_source() was never called"
+            text_src = list(self._photo_text_source_fn())
+            proxy_tp = []
+            for i in range(self.prompt_depth):
+                # Query from the TARGET (photo), k/v = photo text prompt, sg at the
+                # LKP input -- same rule as the sketch side (text_sketch under B4).
+                q_i = self.photo_query_proj_text[i](current_photo_prompts[i].mean(dim=0, keepdim=True))
+                src_i = text_src[i].detach()
+                proxy_tp.append(self.attn_pooling_textp_nets[i](
+                    token_query=q_i, sequence_key=src_i, sequence_value=src_i))
+            proxy_tp = torch.cat(proxy_tp, dim=0)
+            photo_flat = torch.cat([current_photo_prompts[i] for i in range(self.prompt_depth)], dim=0)
+            upd = self.text2photo_net(photo_flat, proxy_tp, proxy_tp).view(self.prompt_depth, self.n_ctx, -1)
+            for i in range(self.prompt_depth):
+                current_photo_prompts[i] = upd[i]
+        ######## TEXT2VIS photo side end ########
+
         ######## Sketch -> Photo mapping (deep layers [cross_layer, prompt_depth)) ########
-        n_deep = self.prompt_depth - self.cross_layer
+        # --exchange_bidir_same_layers: this block covers [0, prompt_depth) too, and
+        # reads the sketch prompts as they were BEFORE the Photo->Sketch update
+        # (self.cross_prompts_sketch), so neither direction sees the other's output.
+        s2p_lo = 0 if self.exchange_bidir_same_layers else self.cross_layer
+        n_deep = self.prompt_depth - s2p_lo
         if not self.disable_exchange and n_deep > 0:
             # Mirror of the --exchange_query_from_target input-side cut on the
             # Photo->Sketch side: by default the LKP INPUT is detached (sketch
@@ -1881,15 +1952,17 @@ class VisualVisualPromptLearner(nn.Module):
                     not self.exchange_query_from_target_no_detach
                     and not self.exchange_detach_source))
             proxy_sketch_tokens = []
-            for i in range(self.cross_layer, self.prompt_depth):
-                j = i - self.cross_layer
+            for i in range(s2p_lo, self.prompt_depth):
+                j = i - s2p_lo
+                sk_src = self.cross_prompts_sketch[i] if self.exchange_bidir_same_layers \
+                    else current_sketch_prompts[i]
                 if self.exchange_query_from_target:
                     # Symmetric to --exchange_query_from_target: the LKP query
                     # comes from the domain being updated (photo here) instead
                     # of the free parameter sketch_proxy_token.
                     seed = current_photo_prompts[i].mean(dim=0, keepdim=True)
                     query_j = self.photo_query_proj[j](seed)
-                    key_val = current_sketch_prompts[i].detach() if target_detach_input else current_sketch_prompts[i]
+                    key_val = sk_src.detach() if target_detach_input else sk_src
                 else:
                     query_j = self.sketch_proxy_token[j]
                     key_val = current_sketch_prompts[i]
@@ -1902,7 +1975,7 @@ class VisualVisualPromptLearner(nn.Module):
             proxy_sketch_prompts = torch.cat(proxy_sketch_tokens, dim=0)
 
             photo_prompts_range = torch.cat(
-                [current_photo_prompts[i].unsqueeze(0) for i in range(self.cross_layer, self.prompt_depth)], dim=0
+                [current_photo_prompts[i].unsqueeze(0) for i in range(s2p_lo, self.prompt_depth)], dim=0
             )
             photo_prompts_flat = photo_prompts_range.view(-1, photo_prompts_range.shape[-1])
             proxy_sketch_flat = proxy_sketch_prompts.view(-1, proxy_sketch_prompts.shape[-1])
@@ -1920,8 +1993,8 @@ class VisualVisualPromptLearner(nn.Module):
             updated_photo_prompts = updated_photo_prompts.view(
                 n_deep, -1, updated_photo_prompts.shape[-1]
             )
-            for i in range(self.cross_layer, self.prompt_depth):
-                current_photo_prompts[i] = updated_photo_prompts[i - self.cross_layer]
+            for i in range(s2p_lo, self.prompt_depth):
+                current_photo_prompts[i] = updated_photo_prompts[i - s2p_lo]
         ######## Sketch -> Photo end ########
 
         ######## PGT: sketch prompts generated from photo prompts ########

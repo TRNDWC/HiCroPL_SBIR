@@ -136,6 +136,25 @@ parser.add_argument('--exchange_bottleneck_rank', type=int, default=0, help='Fal
 parser.add_argument('--propagator_sketch_queried', action='store_true', help='NEW, fully separate Photo->Sketch propagator -- a completely independent code path from the existing LKP/Mapper (attn_pooling_photo_nets/photo2sketch_net and every --exchange_* variant), with its OWN modules (q_proj, pool, mapper_update). Sketch queries photo layer-by-layer: q_l = W_q^l . mean(Z_l), photo enters detached (read-only) as key/value into a per-layer AttentionPooling (self.pool), the results are concatenated across layers into R, and mapper_update (a fresh CrossPromptAttention, called WITHOUT its own query residual) maps R into delta -- P_hat = Q + delta (or the gated variants below). Off by default: constructs NO new module and changes NOTHING when unset. Mutually exclusive with --exchange_detach_source, --exchange_detach_input, --exchange_free_source, --exchange_self_source, --mapper_single_scale, --sketch_self_refine, --sketch_self_refine_ln and --disable_exchange (the old architecture this replaces).')
 parser.add_argument('--propagator_gate_mode', type=str, default='none', choices=['none', 'zero_init', 'learned'], help='Magnitude control for --propagator_sketch_queried (no effect otherwise; passing a non-default value without the flag is an error). "none" = P_hat = Q + delta, unconstrained. "zero_init" = same formula, but mapper_update\'s two residual-branch output projections (attn.out_proj and ffn.c_proj) are explicitly zero-initialised, so delta == 0 and P_hat == Q EXACTLY at step 0 -- no learnable gate. "learned" = P_hat = Q + tanh(gamma_l) * delta with gamma a per-layer nn.Parameter initialised to 0 (ReZero-style), so delta is scaled to 0 at step 0 but the scale itself is learned.')
 parser.add_argument('--propagator_bottleneck_rank', type=int, default=0, help='Low-rank bottleneck for --propagator_sketch_queried (no effect otherwise; a nonzero value without the flag is an error). 0 = off. >0 (e.g. 16/32/64/128): R (the concatenated per-layer LKP output, [cross_layer, 768]) is routed through W_down (768->rank, no bias) then W_up (rank->768, no bias) before reaching mapper_update, restricting the photo->sketch information channel to `rank` dimensions.')
+parser.add_argument('--linear_projection_layers', type=str, default='all', choices=['all', 'first'],
+                    help='With --exchange_linear_projection: "all" (default, unchanged) = one Linear per '
+                         'coupling layer; "first" = only layer 0 is P_sketch = Linear(P_photo), every later '
+                         'layer keeps its own independent sketch prompt (LIN1).')
+parser.add_argument('--linear_projection_detach', action='store_true',
+                    help='With --exchange_linear_projection: stop-gradient on P_photo, i.e. '
+                         'P_sketch = Linear(sg(P_photo)); the sketch-side loss no longer reaches the photo '
+                         'prompt (LIN1 / LINALL). Off by default = unchanged (gradient both ways).')
+parser.add_argument('--exchange_bidir_same_layers', action='store_true',
+                    help='BIDIR: with --exchange_query_from_target and --cross_layer == --prompt_depth, add a '
+                         'Sketch->Photo block over the SAME layers [0, prompt_depth): its own LKP, photo query '
+                         'projection and mapper (sketch2photo_net). Both blocks read the prompts as they are '
+                         'BEFORE either update; sg at each LKP input as in --exchange_query_from_target.')
+parser.add_argument('--exchange_text_to_photo', action='store_true',
+                    help='TEXT2VIS: with --lkp_input_source text_sketch (sketch <- sketch text prompts), add '
+                         'the mirror block photo <- photo text prompts (text_prompt_photo.cross_prompts_text, '
+                         'detached): own LKP AttentionPooling(512), query Linear(768->512) of mean(photo '
+                         'prompt_i), mapper CrossPromptAttention(768, encoder_hidden_size=512) that replaces '
+                         'the photo prompts. Built in a forked RNG stream.')
 parser.add_argument('--exchange_linear_projection', action='store_true', help='Simplest baseline for the ablation table (MaPLe/CLIP-AT-style coupling): one nn.Linear(768,768) per cross_layer layer, applied directly to the photo prompt and REPLACING the sketch prompt at that layer. nn.Linear operates on the last dim, so it is applied per-token (same weight across the n_ctx tokens of a layer). No LKP, no attention, no query mechanism, no detach (gradient flows both ways between photo and sketch through the Linear, matching how MaPLe/CLIP-AT\'s own coupling function works). Replaces the WHOLE Photo->Sketch block; mutually exclusive with every other --exchange_*/--propagator_* flag and with --disable_exchange (this flag IS the mechanism).')
 parser.add_argument('--exchange_sketch_retrieval', action='store_true', help='Per-token retrieval variant: the LKP query is cross_prompts_sketch[i] ITSELF (all n_ctx rows, no projection, no averaging) instead of a single compressed proxy, so AttentionPooling\'s own built-in residual (token_query + attn(...)) lets each sketch token independently pull what it needs from photo while keeping its own identity -- output shape stays [n_ctx, dim] per layer, NO compression to 1 token. Reuses the SAME attn_pooling_photo_nets and photo2sketch_net modules unmodified (no new nn.Module, no sketch_query_proj -- fewer trainable params than --exchange_query_from_target). Mapper is then called with query=cross_prompts_sketch RAW, key/value=R (concat of the n_ctx-wide LKP outputs across all cross_layer layers, cross_layer*n_ctx rows instead of cross_layer) -- sketch appears twice on the path to the output (once via the LKP residual, once via the Mapper\'s own linear_q(Q) residual). Photo always enters the LKP detached (built in, read-only, LKP stays trainable). Mutually exclusive with --exchange_sketch_driven, --exchange_query_from_target, --exchange_detach_source, --exchange_detach_lkp_input, --exchange_no_lkp, --exchange_no_mapper, --exchange_free_source, --exchange_self_source and --mapper_single_scale (the last because it assumes 1 row per layer in the k/v, which breaks under this design\'s n_ctx rows per layer). Requires default --n_proxy 1 (unused by this path).')
 parser.add_argument('--exchange_sketch_driven', action='store_true', help='Redesign of the Photo->Sketch block around "photo only supplies knowledge, sketch decides what to take". Two coupled changes. (a) Sketch-queried extraction: the LKP query stops being a free parameter (photo_proxy_token is no longer assigned) and becomes W_q^l . mean(Z_l), a per-layer Linear over the mean of that layer\'s SKETCH prompt, so the sketch side chooses what to pull out of photo -- and cross_prompts_sketch gains a second gradient path (it is otherwise ~45x weaker than the photo side). The photo prompts enter the LKP detached, so photo stays read-only while the LKP still learns. (b) Gated delta injection: the Mapper is called through forward_delta (its own query residual removed) and the result is injected as P_hat_l = Z_l + tanh(gamma_l) . delta_l with a per-layer gamma initialised to ZERO, so at step 0 the sketch prompt is preserved exactly instead of being overwritten by a randomly initialised projection. Expect gamma to move first and the Mapper/LKP to start learning only once it leaves zero (ReZero behaviour, not a bug). Adds one Linear per layer plus one scalar per layer. Mutually exclusive with --exchange_detach_source, --exchange_detach_lkp_input, --exchange_no_lkp, --exchange_no_mapper, --exchange_free_source, --exchange_self_source and --mapper_single_scale.')
@@ -201,6 +220,27 @@ parser.add_argument('--aug_mask_same_class', action='store_true',
                     help='Control (reviewers QSff W1, Bmg8 Q2): same masking as '
                          '--align_mask_same_class, applied to the augmentation-branch InfoNCE '
                          '(loss_aug). Requires --aug_loss_fn infonce.')
+parser.add_argument('--aug_pull_same_class', action='store_true',
+                    help='Augmentation-branch InfoNCE (loss_aug) with same-class PULL, in-domain: '
+                         'for anchor i of [f; f_aug], the positives are its paired view plus every '
+                         'other row of the same class in the same domain; the denominator is every '
+                         'row but i. l_i = -mean over positives of log softmax. With one image per '
+                         'class in the batch this is exactly the default loss_aug. Requires '
+                         '--aug_shared_encoder and --aug_loss_fn infonce; not combinable with '
+                         '--aug_mask_same_class.')
+parser.add_argument('--aug_frozen_target', action='store_true',
+                    help='FROZEN: the augmented views go through clip_aug kept FULLY frozen -- vanilla CLIP, '
+                         'no prompt, pre-trained LayerNorm (not reopened), forward under torch.no_grad(). The '
+                         'clean views still go through the encoder being trained; loss_aug is unchanged. '
+                         'Not combinable with --aug_shared_encoder or --disable_aug_branch.')
+parser.add_argument('--aug_as_data', action='store_true',
+                    help='AUGONLY: no loss_aug. The augmented views (through the encoder being trained, '
+                         'requires --aug_shared_encoder) are used as extra data for the base loss: '
+                         'L = 0.5 * (L_cross + CE on clean views) + 0.5 * (L_cross + CE on augmented views). '
+                         '--lambda_aug, --aug_mask_same_class and --aug_pull_same_class do not apply.')
+parser.add_argument('--smoke_steps', type=int, default=0,
+                    help='Smoke test only: if > 0, train 1 epoch of this many batches and validate on 2 '
+                         'batches per loader. 0 (default) = normal training, nothing changes.')
 parser.add_argument('--anchor_reg', action='store_true',
                     help='Control (reviewer Bmg8 Q2): anchor regularizer instead of the '
                          'uniformity regularizer. A separate, fully frozen vanilla CLIP '
@@ -551,6 +591,63 @@ if opts.aug_mask_same_class:
     if opts.aug_loss_fn != 'infonce':
         raise ValueError(f"--aug_mask_same_class requires --aug_loss_fn infonce (got "
                          f"{opts.aug_loss_fn!r}): only InfoNCE has negatives to mask.")
+if opts.aug_pull_same_class:
+    if opts.aug_mask_same_class:
+        raise ValueError("--aug_pull_same_class and --aug_mask_same_class are mutually exclusive: "
+                         "one pulls same-class rows, the other removes them.")
+    if opts.disable_aug_branch:
+        raise ValueError("--aug_pull_same_class has no effect under --disable_aug_branch.")
+    if opts.aug_loss_fn != 'infonce':
+        raise ValueError(f"--aug_pull_same_class requires --aug_loss_fn infonce (got "
+                         f"{opts.aug_loss_fn!r}).")
+    if not (opts.aug_shared_encoder or opts.aug_frozen_target):
+        raise ValueError("--aug_pull_same_class requires --aug_shared_encoder or --aug_frozen_target "
+                         "(clip_aug with trainable LayerNorm is not a defined target for it).")
+if opts.aug_frozen_target:
+    if opts.aug_shared_encoder or opts.disable_aug_branch:
+        raise ValueError("--aug_frozen_target needs clip_aug: not combinable with --aug_shared_encoder "
+                         "or --disable_aug_branch.")
+    if opts.text_variant == 'desc_sep':
+        raise ValueError("--aug_frozen_target is not combinable with --text_variant desc_sep "
+                         "(that variant trains clip_aug's text-tower LayerNorm).")
+if opts.aug_as_data:
+    if not opts.aug_shared_encoder or opts.disable_aug_branch:
+        raise ValueError("--aug_as_data requires --aug_shared_encoder (augmented views through the "
+                         "encoder being trained) and no --disable_aug_branch.")
+    for _f in ('aug_mask_same_class', 'aug_pull_same_class', 'aug_frozen_target', 'anchor_reg',
+               'aug_detach_view'):
+        if getattr(opts, _f):
+            raise ValueError(f"--aug_as_data is not combinable with --{_f}: there is no loss_aug.")
+    if opts.aug_side != 'both' or opts.aug_shared_side != 'both':
+        raise ValueError("--aug_as_data needs both augmented views (--aug_side both, --aug_shared_side both).")
+    if opts.eval_mode == 'fine_grained':
+        raise ValueError("--aug_as_data is defined for the category loss only.")
+if (opts.linear_projection_layers != 'all' or opts.linear_projection_detach) \
+        and not opts.exchange_linear_projection:
+    raise ValueError("--linear_projection_layers / --linear_projection_detach require "
+                     "--exchange_linear_projection.")
+if opts.exchange_bidir_same_layers:
+    if not opts.exchange_query_from_target or opts.disable_exchange:
+        raise ValueError("--exchange_bidir_same_layers requires --exchange_query_from_target "
+                         "(and no --disable_exchange).")
+    if opts.cross_layer != opts.prompt_depth:
+        raise ValueError("--exchange_bidir_same_layers requires --cross_layer == --prompt_depth "
+                         "(both directions over the same layers).")
+    for _f in ('exchange_detach_source', 'exchange_query_from_target_no_detach',
+               'exchange_detach_lkp_input', 'mapper_single_scale', 'exchange_text_to_photo',
+               'lkp_mean', 'exchange_no_lkp', 'exchange_no_mapper') + _LKP_VARIANTS:
+        if getattr(opts, _f, False):
+            raise ValueError(f"--exchange_bidir_same_layers is not combinable with --{_f}.")
+    if opts.lkp_input_source != 'photo' or opts.exchange_bottleneck_rank > 0 \
+            or opts.lkp_query_rank > 0 or opts.lkp_freeze_projections:
+        raise ValueError("--exchange_bidir_same_layers: only the plain --exchange_query_from_target "
+                         "pipeline is supported.")
+if opts.exchange_text_to_photo:
+    if opts.lkp_input_source != 'text_sketch':
+        raise ValueError("--exchange_text_to_photo requires --lkp_input_source text_sketch "
+                         "(TEXT2VIS = sketch <- sketch text AND photo <- photo text).")
+if opts.smoke_steps < 0:
+    raise ValueError("--smoke_steps must be >= 0.")
 if opts.cross_modal_loss != 'joint' and opts.eval_mode == 'fine_grained':
     raise ValueError("--cross_modal_loss has no effect with --eval_mode fine_grained (the alignment "
                      "term is a triplet loss there).")
