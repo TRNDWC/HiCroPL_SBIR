@@ -3,6 +3,13 @@ import argparse
 parser = argparse.ArgumentParser(description='Sketch-based OD')
 
 parser.add_argument('--exp_name', type=str, default='LN_prompt')
+parser.add_argument('--seed', type=int, default=42,
+                    help='Global seed (pl.seed_everything + the DataLoader generator). Default 42 = '
+                         'the value that used to be hard-coded, so a run without this flag is '
+                         'bit-identical to before. Any other value appends "_s<seed>" to --exp_name '
+                         '(unless it already ends with it), so runs that differ only in seed never '
+                         'share a saved_models/ or tb_logs/ directory -- the trainer resumes from '
+                         'saved_models/<exp_name>/last.ckpt when it exists.')
 
 # --------------------
 # DataLoader Options
@@ -171,6 +178,15 @@ parser.add_argument('--ctx_init', type=str, default='a photo of a', help='Initia
 parser.add_argument('--ctx_init_sketch', type=str, default='a sketch of a', help='Initial text context for sketch prompt learner')
 parser.add_argument('--temperature', type=float, default=0.07, help='Temperature for InfoNCE Loss')
 parser.add_argument('--lambda_cross_modal', type=float, default=1.0, help='Weight for sketch-photo InfoNCE alignment')
+parser.add_argument('--align_mask_same_class', action='store_true',
+                    help='Align the sketch-photo InfoNCE (loss_cross_modal, joint form) with the '
+                         'categorical retrieval target: every same-class row except the paired '
+                         'positive is dropped from the softmax denominator, in BOTH domains, so other '
+                         'photos/sketches of the anchor\'s class -- which count as correct at '
+                         'retrieval -- are no longer pushed away. The positive and every other-class '
+                         'negative are unchanged; with no same-class pair in the batch the loss is '
+                         'identical to the default. Off by default (the 5585143 behaviour). Not '
+                         'available with --eval_mode fine_grained (triplet loss there).')
 parser.add_argument('--lambda_ce', type=float, default=1.0, help='Weight for prompted visual-text classification loss')
 parser.add_argument('--lambda_aug', type=float, default=1.0, help='Weight for the augmentation-branch InfoNCE loss, i.e. lambda_aug * (InfoNCE(photo, photo_aug) + InfoNCE(sketch, sketch_aug)). One weight for both terms. Default 1.0 reproduces the behaviour from before this flag existed. Setting 0.0 zeroes the loss but STILL builds clip_aug, still runs its two forward passes, and still leaves its params in the optimizer receiving zero gradient -- use --disable_aug_branch instead for a clean removal (no second backbone, no augmented tensors from the dataset, no idle params in the log).')
 parser.add_argument('--kmeans_min_per_category', type=int, default=3, help='Min photo images per category sampled (stratified) for k-means prompt-init anchor')
@@ -242,6 +258,9 @@ if opts.text_variant != 'template':
             f"Pass both files, or use --text_variant template."
         )
 
+if opts.align_mask_same_class and opts.eval_mode == 'fine_grained':
+    raise ValueError("--align_mask_same_class has no effect with --eval_mode fine_grained (the "
+                     "alignment term is a triplet loss there, not InfoNCE).")
 if opts.aug_shared_encoder and opts.aug_identity_transform:
     if not opts.allow_degenerate_aug:
         raise ValueError(

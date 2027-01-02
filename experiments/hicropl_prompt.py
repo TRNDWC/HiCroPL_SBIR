@@ -17,7 +17,12 @@ from experiments.options import opts
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 if __name__ == '__main__':
-    SEED = 42
+    SEED = opts.seed  # default 42 = the value that used to be hard-coded here
+    # Runs that differ only in seed must not share saved_models/<exp_name>
+    # (resume reads last.ckpt from there) or tb_logs/<exp_name>.
+    if SEED != 42 and not opts.exp_name.endswith(f'_s{SEED}'):
+        opts.exp_name = f'{opts.exp_name}_s{SEED}'
+        print(f"[CONFIG] --seed {SEED}: exp_name -> {opts.exp_name}")
     # Set seed for reproducibility — bao gồm Python, NumPy, PyTorch, CUDA
     pl.seed_everything(SEED, workers=True)
 

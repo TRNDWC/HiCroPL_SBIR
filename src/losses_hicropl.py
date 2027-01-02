@@ -29,7 +29,15 @@ def aug_pair_loss(f_clean, f_aug, temperature, kind='infonce'):
     raise ValueError(f"unknown aug_loss_fn: {kind!r}")
 
 
-def cross_loss(feature_1, feature_2, temperature):
+def cross_loss(feature_1, feature_2, temperature, class_labels=None):
+    """NT-Xent over the 2B rows of [feature_1; feature_2]; row i's positive is i+-B.
+
+    class_labels (optional, [B], the class of pair i): when given, every OTHER
+    row of the same class is removed from the softmax denominator (logit set to
+    -inf), so same-class instances are no longer pushed apart. The positive is
+    never masked, so each row keeps at least one finite logit. With no
+    same-class pair in the batch the result equals the unmasked loss exactly.
+    """
     device = feature_1.device
     labels = torch.cat([torch.arange(len(feature_1)) for _ in range(2)], dim=0)
     labels = (labels.unsqueeze(0) == labels.unsqueeze(1)).float()
@@ -40,6 +48,13 @@ def cross_loss(feature_1, feature_2, temperature):
     features = torch.cat((feature_1, feature_2), dim=0)  # (2*B, Feat_dim)
 
     similarity_matrix = torch.matmul(features, features.T)  # (2*B, 2*B)
+    if class_labels is not None:
+        cls = class_labels.to(device).reshape(-1)
+        cls = torch.cat([cls, cls], dim=0)
+        same_class_not_positive = (cls.unsqueeze(0) == cls.unsqueeze(1)) & ~labels.bool()
+        # `labels` is True on the diagonal and on the paired positive, so neither
+        # is masked here; the diagonal is dropped below by `mask` as before.
+        similarity_matrix = similarity_matrix.masked_fill(same_class_not_positive, float('-inf'))
 
     # discard the main diagonal from both: labels and similarities matrix
     mask = torch.eye(labels.shape[0], dtype=torch.bool).to(device)
@@ -102,7 +117,10 @@ def loss_fn_hicropl(args, features, return_components=False):
         dist_neg = 1.0 - F.cosine_similarity(sketch_feat, neg_feat)
         loss_cross_modal = lambda_cross_modal * F.relu(dist_pos - dist_neg + triplet_margin).mean()
     else:
-        loss_cross_modal = lambda_cross_modal * cross_loss(sketch_feat, photo_feat, temperature)
+        # --align_mask_same_class: same-class rows (both domains) leave the denominator.
+        align_labels = label if getattr(args, 'align_mask_same_class', False) else None
+        loss_cross_modal = lambda_cross_modal * cross_loss(sketch_feat, photo_feat, temperature,
+                                                           class_labels=align_labels)
 
     # --- L4: Cross-Entropy Loss (text - photo) + (text - sketch) ---
     loss_ce_photo = F.cross_entropy(logits_photo, label)
